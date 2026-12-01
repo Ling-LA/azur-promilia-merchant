@@ -44,19 +44,23 @@ def policy(cfg=None):
     cfg.pop("food_target_percent", None)
     cfg.setdefault("food_batch", 8)
     cfg["food_target_satiety"] = food_target(cfg)
+    cfg.setdefault("food_auto_select", "food_recipe" not in cfg)
     for key in (
         "daily_orders", "auto_refresh", "auto_craft", "auto_field_supply", "daily_sell",
         "daily_building", "daily_ranch", "daily_food", "daily_dispatch",
         "daily_labor_dispatch", "daily_ranch_dispatch", "gather_flight",
-        "ui_minimize_on_start",
+        "ui_minimize_on_start", "food_auto_select",
     ):
         if type(cfg.setdefault(key, True)) is not bool:
             raise ValueError(f"策略开关必须为布尔值：{key}")
     cfg["daily_labor_dispatch"], cfg["daily_ranch_dispatch"] = dispatch_sites(cfg)
     if type(cfg["food_batch"]) is not int or not 1 <= cfg["food_batch"] <= 100:
         raise ValueError("手动制作份数应在 1 到 100 之间")
-    if not str(cfg.get("food_recipe", "惊奇爆谷")).strip():
-        raise ValueError("请输入烹饪食谱")
+    food = cfg.get("food_recipe", "惊奇爆谷")
+    if not isinstance(food, str):
+        raise ValueError("食谱应为用逗号分隔的名称")
+    if not cfg["food_auto_select"] and not food.strip(" ,，"):
+        raise ValueError("请勾选食谱或开启自动选食谱")
     if not isinstance(cfg["sell_while_orders_pending"], list) or not isinstance(
         cfg["keep_stock"], dict
     ):
@@ -293,25 +297,33 @@ def reserved_for_orders(cards, routes):
 
 
 def sale_value(product, ledger, cfg, orders_pending, protected=()):
+    value, _ = assess_sale(product, ledger, cfg, orders_pending, protected)
+    return value
+
+
+def assess_sale(product, ledger, cfg, orders_pending, protected=()):
+    """Return the whole-stack value or the rule that excluded this quote."""
     p = product
     if not p["price"] or not p["qty"] or not p["name"]:
-        return None
-    if p["name"] in protected or (
-        orders_pending and p["name"] not in cfg["sell_while_orders_pending"]
-    ):
-        return None
+        return None, "报价不完整"
+    if p["name"] in protected:
+        return None, "订单用料预留"
+    if orders_pending and p["name"] not in cfg["sell_while_orders_pending"]:
+        return None, "订单未核清时保留"
     # Maximum mode selects a whole stack. Skip stacks with any protected stock.
     if cfg["keep_stock"].get(p["name"], 0):
-        return None
+        return None, "设置了保留库存"
     total = p["qty"] * p["price"]
     if total < cfg["minimum_stack_income"]:
-        return None
+        return None, "整组收入低于门槛"
     baseline = ledger.median(p["name"], cfg["history_days"])
     history_rise = (p["price"] / baseline - 1) * 100 if baseline else None
     changes = [v for v in [p["rise"], history_rise] if v is not None]
-    if not changes or max(changes) + 1e-8 < cfg["minimum_rise_percent"]:
-        return None
-    return total
+    if not changes:
+        return None, "涨幅未读到"
+    if max(changes) + 1e-8 < cfg["minimum_rise_percent"]:
+        return None, "涨幅低于门槛"
+    return total, None
 
 
 def expand_recipe(item, quantity, recipes, stock=None):

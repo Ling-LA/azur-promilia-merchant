@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import task_events
 from .combat import CombatEncounter, CombatHUD
 from .daily_gift import daily_gift_open
 from .field_distance import one_metre_label
@@ -781,6 +782,7 @@ class Field:
         raise Stopped(f"采集图鉴未能完整核实 {item}")
 
     def tracking(self, item, *, target_stock=None):
+        task_events.step("核对图鉴追踪", item)
         frame, state = self.select(item)
         if state["toggle"] == "追踪" or (
             target_stock is not None
@@ -1488,6 +1490,7 @@ class Field:
 
     def approach(self, item, sprite, stop_at=3, flight=True, pick=False):
         """Centre the world badge, then move a short distance and observe again."""
+        task_events.step("接近采集点", item)
         ground = ground_resource(item)
         allow_ledge_flight = flight and pick
         keep_height = False

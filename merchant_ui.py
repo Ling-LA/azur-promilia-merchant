@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from datetime import datetime
 import subprocess
 import sys
 from threading import Thread
@@ -15,6 +16,7 @@ from tkinter import messagebox
 from uuid import uuid4
 
 from merchant.strategy import policy
+from merchant.task_events import record_steps, step
 from merchant.ui_activity import (
     ActivityState,
     LogTail,
@@ -23,6 +25,8 @@ from merchant.ui_activity import (
     worker_presence,
 )
 from merchant.ui_dashboard import COMMANDS, Dashboard
+from merchant.ui_log import LogPresenter
+from merchant.ui_materials import split_names
 from merchant.vision import ROOT
 
 
@@ -30,21 +34,26 @@ SETTINGS = ROOT / "policy.json"
 
 
 def worker(folder):
+    from merchant.updater import application_session
+
     os.environ["MERCHANT_STOP_FILE"] = str(folder / "stop")
     with (
+        application_session(ROOT),
         worker_presence(folder),
         (folder / "log.txt").open("w", encoding="utf-8", buffering=1) as log,
         contextlib.redirect_stdout(log),
         contextlib.redirect_stderr(log),
+        record_steps(log),
     ):
         try:
+            args = json.loads((folder / "args.json").read_text(encoding="utf-8"))
+            step("启动任务", COMMANDS.get(args[0], args[0]))
             from merchant_tool import main
 
-            args = json.loads((folder / "args.json").read_text(encoding="utf-8"))
             main(args)
-            print("任务完成")
+            print(f"[{datetime.now():%H:%M:%S}] 任务完成", flush=True)
         except Exception as err:
-            print(f"任务停止 · {err}")
+            print(f"[{datetime.now():%H:%M:%S}] 任务停止 · {err}", flush=True)
             return 1
     return 0
 
@@ -57,13 +66,9 @@ def task_arguments(command, cfg, *, slot, need, count):
             raise ValueError("订单卡位应为 1–16，材料序号应为 1–2，目标数量至少为 1")
         args += ["--slot", str(slot), "--need", str(need), "--count", str(count)]
     if command in {"gather", "approach"}:
-        items = [
-            s.strip()
-            for s in cfg["gather_targets"].replace("，", ",").split(",")
-            if s.strip()
-        ]
+        items = split_names(cfg["gather_targets"])
         if not items:
-            raise ValueError("请输入要追踪的材料")
+            raise ValueError("请先勾选要追踪的材料")
         args.append(items[0])
         if not cfg["gather_flight"]:
             args.append("--walk")
@@ -102,6 +107,7 @@ class Panel(Dashboard):
         self.proc = self.folder = self.tail = None
         self.started = None
         self.activity = ActivityState()
+        self.presenter = LogPresenter(self.activity)
         self.discovery = discover
         self.lookup = False
         self.responses = SimpleQueue()
@@ -113,46 +119,107 @@ class Panel(Dashboard):
         self.loading_history = False
         self.stopping = False
         self.timer = None
-        super().__init__(root, policy())
+        self.save_timer = None
+        self.dirty = set()
+        super().__init__(root, self.read_settings())
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>", self.on_destroy, add="+")
         self.timer = root.after(160, self.tick)
 
-    def snapshot(self):
-        cfg = policy()
+    @staticmethod
+    def read_settings():
         try:
-            cfg.update({key: int(v.get()) for key, v in self.vars.items()})
-            cfg["gather_nodes"] = int(self.count.get())
-        except ValueError:
-            raise ValueError("奖励、次数、数量及收入门槛需填写整数") from None
-        cfg.update({k: v.get() for k, v in self.switches.items()})
+            return policy(json.loads(SETTINGS.read_text(encoding="utf-8-sig")))
+        except FileNotFoundError:
+            return policy()
+
+    def setting_value(self, key):
+        value = self.settings_vars[key].get()
+        if key in self.vars or key in {
+            "gather_nodes",
+            "ui_produce_slot",
+            "ui_produce_need",
+            "ui_produce_count",
+        }:
+            try:
+                value = int(value)
+            except ValueError:
+                raise ValueError("数量与门槛需填写整数") from None
+        if key == "gather_nodes" and not 1 <= value <= 100:
+            raise ValueError("采集点数应为 1 到 100")
+        if key == "ui_produce_slot" and not 1 <= value <= 16:
+            raise ValueError("订单卡位应为 1 到 16")
+        if key == "ui_produce_need" and not 1 <= value <= 2:
+            raise ValueError("材料序号应为 1 或 2")
+        if key == "ui_produce_count" and value < 1:
+            raise ValueError("制作数量至少为 1")
+        return value.strip() if isinstance(value, str) else value
+
+    def updated_settings(self, cfg, keys):
+        cfg = dict(cfg)
+        cfg.update((key, self.setting_value(key)) for key in keys)
         cfg["daily_dispatch"] = (
             cfg["daily_labor_dispatch"] or cfg["daily_ranch_dispatch"]
         )
-        cfg.update(
-            gather_targets=self.targets.get().strip(),
-            food_recipe=self.food.get().strip(),
-            gather_flight=self.flight.get(),
-            sale_only=self.only.get().strip(),
-            ui_minimize_on_start=self.minimize.get(),
-        )
-        if not 1 <= cfg["gather_nodes"] <= 100:
-            raise ValueError("采集点数应为 1 到 100")
         return policy(cfg)
+
+    def snapshot(self):
+        return self.updated_settings(self.read_settings(), self.settings_vars)
 
     def persist(self, cfg):
         path = SETTINGS.with_suffix(f".{uuid4().hex}.tmp")
-        path.write_text(
-            json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        path.replace(SETTINGS)
-        self.status.set("设置已保存")
+        try:
+            path.write_text(
+                json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+            path.replace(SETTINGS)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def cancel_save_timer(self):
+        if self.save_timer is not None:
+            self.root.after_cancel(self.save_timer)
+            self.save_timer = None
+
+    def changed(self, key):
+        self.dirty.add(key)
+        self.update_options()
+        self.cancel_save_timer()
+        self.status.set("等待自动保存…")
+        if isinstance(self.settings_vars[key], tk.BooleanVar) or key in {
+            "gather_targets",
+            "food_recipe",
+        }:
+            self.save()
+        else:
+            self.save_timer = self.root.after(450, self.save)
 
     def save(self):
+        self.cancel_save_timer()
+        if not self.dirty:
+            return
         try:
-            self.persist(self.snapshot())
+            cfg = self.read_settings()
+            saved = set()
+            error = None
+            for key in self.settings_vars:
+                if key not in self.dirty or key in saved:
+                    continue
+                keys = {key}
+                if key in {"food_auto_select", "food_recipe"}:
+                    keys = {"food_auto_select", "food_recipe"}
+                try:
+                    cfg = self.updated_settings(cfg, keys)
+                except ValueError as exc:
+                    error = exc
+                else:
+                    saved.update(keys)
+            if saved:
+                self.persist(cfg)
+                self.dirty.difference_update(saved)
+            self.status.set(f"未保存 · {error}" if self.dirty else "设置已自动保存")
         except (ValueError, OSError) as err:
-            messagebox.showerror("无法保存设置", str(err), parent=self.root)
+            self.status.set(f"自动保存失败 · {err}")
 
     def start(self, command):
         if self.busy:
@@ -167,6 +234,9 @@ class Panel(Dashboard):
                 count=self.batch.get(),
             )
             self.persist(cfg)
+            self.cancel_save_timer()
+            self.dirty.clear()
+            self.status.set("设置已自动保存")
             folder = self.jobs_dir / uuid4().hex
             folder.mkdir(parents=True)
             (folder / "args.json").write_text(
@@ -184,6 +254,7 @@ class Panel(Dashboard):
         self.tail = LogTail(folder / "log.txt", recent=process is None)
         self.loading_history = process is None
         self.activity = ActivityState()
+        self.presenter = LogPresenter(self.activity, command=args[0])
         self.last_elapsed = -1
         elapsed = 0
         if process is None:
@@ -229,22 +300,28 @@ class Panel(Dashboard):
             self.log.configure(state="normal")
             segments = []
             for entry in entries:
-                self.activity.feed(entry)
-                stamp = (
-                    "历史记录"
-                    if self.loading_history and entry.observed
-                    else entry.time
-                )
-                group = "attention" if entry.tag in {"warning", "error"} else "routine"
-                segments.extend(
-                    (
-                        stamp + "   ",
-                        ("time", group),
-                        entry.text + "\n",
-                        (entry.tag, group),
+                for row in self.presenter.feed(entry):
+                    stamp = (
+                        "历史记录"
+                        if self.loading_history and row.observed
+                        else row.time
                     )
-                )
-            self.log.insert("end", *segments)
+                    group = (
+                        "attention" if row.tag in {"warning", "error"} else "routine"
+                    )
+                    detail = f" · {row.detail}" if row.detail else ""
+                    segments.extend(
+                        (
+                            stamp + "   ",
+                            ("time", group),
+                            f"【{row.state}】",
+                            (row.tag, group),
+                            f"{row.action}{detail}\n",
+                            (row.tag, group),
+                        )
+                    )
+            if segments:
+                self.log.insert("end", *segments)
             lines = int(self.log.index("end-1c").split(".")[0])
             if lines > 2200:
                 self.log.delete("1.0", f"{lines - 2000 + 1}.0")
@@ -256,7 +333,10 @@ class Panel(Dashboard):
             if not self.stopping:
                 self.badge.set(
                     "等待中"
-                    if self.activity.phase.startswith("等待")
+                    if (
+                        self.presenter.state == "等待"
+                        or self.activity.phase.startswith("等待")
+                    )
                     and self.activity.phase != "等待运行记录"
                     else "运行中"
                 )
@@ -405,19 +485,26 @@ class Panel(Dashboard):
             self.stop.configure(state="disabled")
 
     def on_destroy(self, event):
-        if event.widget is self.root and self.timer is not None:
-            self.root.after_cancel(self.timer)
-            self.timer = None
+        if event.widget is self.root:
+            self.cancel_save_timer()
+            if self.timer is not None:
+                self.root.after_cancel(self.timer)
+                self.timer = None
 
     def close(self):
+        self.save()
         if self.proc is not None:
             self.cancel()
         self.root.destroy()
 
 
+def launch_dashboard():
+    from merchant.ui_startup import launch_dashboard as launch
+
+    launch(updated=sys.argv[1:] == ["--updated"])
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--worker"]:
         sys.exit(worker(Path(sys.argv[2])))
-    root = tk.Tk()
-    Panel(root)
-    root.mainloop()
+    launch_dashboard()

@@ -1,8 +1,10 @@
 import unittest
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from merchant.facility import Facility, FieldSource, SourceEmpty, Unavailable
+from merchant.task_events import record_steps
 
 
 class WorkshopTarget(unittest.TestCase):
@@ -138,7 +140,10 @@ class WorkshopTarget(unittest.TestCase):
         self.fac.nav.go.assert_not_called()
 
     def test_gathers_full_deficit_then_makes_all_twenty(self):
-        self.assertEqual(self.supply("月麻布", 30)["after"], 30)
+        events = StringIO()
+        with record_steps(events):
+            self.assertEqual(self.supply("月麻布", 30)["after"], 30)
+        self.assertIn('"action": "开始制作", "detail": "月麻布 × 20"', events.getvalue())
         self.assertEqual(
             self.moves,
             [

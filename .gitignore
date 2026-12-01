@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 data/
+/dist/
 /profiles/routes/
 .env
 .ruff_cache/

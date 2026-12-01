@@ -2,6 +2,8 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk
 
+from .food_recipes import KNOWN_FOOD_RECIPES
+from .ui_materials import ChoiceField, material_choices
 from .ui_widgets import (
     BANNER,
     GOLD,
@@ -95,7 +97,8 @@ class Dashboard:
         self.root = root
         root.title("家园行商 · 蓝色星原")
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        root.geometry(f"{min(1170, sw - 44)}x{min(780, sh - 88)}")
+        width, height = min(1170, sw - 44), min(780, sh - 88)
+        root.geometry(f"{width}x{height}+{(sw - width) // 2}+{(sh - height) // 2}")
         root.minsize(min(900, sw - 44), min(625, sh - 88))
         root.configure(bg=PAPER)
         root.rowconfigure(0, weight=1)
@@ -122,12 +125,21 @@ class Dashboard:
         self.flight = tk.BooleanVar(root, cfg.get("gather_flight", True))
         self.minimize = tk.BooleanVar(root, cfg.get("ui_minimize_on_start", True))
         self.only = string(cfg.get("sale_only", ""))
-        self.food = string(cfg.get("food_recipe", "惊奇爆谷"))
-        self.slot, self.need, self.batch = (string(1) for _ in range(3))
+        self.auto_food = tk.BooleanVar(
+            root, cfg.get("food_auto_select", "food_recipe" not in cfg)
+        )
+        self.food = string(
+            cfg.get("food_recipe", "" if self.auto_food.get() else "惊奇爆谷")
+        )
+        self.slot, self.need, self.batch = (
+            string(cfg.get(key, 1))
+            for key in ("ui_produce_slot", "ui_produce_need", "ui_produce_count")
+        )
         self.task_name, self.stage = string("等待启动任务"), string("待命")
         self.elapsed, self.next_check = string("—"), string("—")
         self.task_detail = string("")
-        self.badge, self.status = string("空闲"), string("设置已保存")
+        self.badge, self.status = string("空闲"), string("设置会自动保存")
+        self.release_status = string("")
         self.page_name, self.date, self.enabled = string(""), string(""), string("")
         self.follow = tk.BooleanVar(root, True)
         self.alerts_only = tk.BooleanVar(root, False)
@@ -146,17 +158,22 @@ class Dashboard:
         self.set_busy(False)
         self.show_date()
         self.update_options()
-        for value in (
-            *self.vars.values(),
-            *self.switches.values(),
-            self.targets,
-            self.count,
-            self.flight,
-            self.minimize,
-            self.only,
-            self.food,
-        ):
-            value.trace_add("write", self.changed)
+        self.settings_vars = dict(
+            **self.vars,
+            **self.switches,
+            gather_targets=self.targets,
+            gather_nodes=self.count,
+            gather_flight=self.flight,
+            ui_minimize_on_start=self.minimize,
+            sale_only=self.only,
+            food_recipe=self.food,
+            food_auto_select=self.auto_food,
+            ui_produce_slot=self.slot,
+            ui_produce_need=self.need,
+            ui_produce_count=self.batch,
+        )
+        for key, value in self.settings_vars.items():
+            value.trace_add("write", lambda *_, key=key: self.changed(key))
 
     def build_sidebar(self):
         rail = tk.Frame(self.root, width=178, bg=RAIL)
@@ -209,10 +226,20 @@ class Dashboard:
             self.nav_buttons[key] = btn
         footer = tk.Frame(rail, bg=RAIL)
         footer.grid(row=4, sticky="ew", padx=15, pady=(12, 18))
-        button(footer, "保存设置", self.save, kind="rail").pack(fill="x")
-        label(footer, textvariable=self.status, bg=RAIL, color=MINT, size=12).pack(
-            anchor="center", pady=(8, 0)
+        tk.Frame(footer, bg=RAIL_ACTIVE, height=1).pack(fill="x", pady=(0, 10))
+        label(
+            footer,
+            textvariable=self.status,
+            bg=RAIL,
+            color=MINT,
+            size=12,
+            wraplength=146,
+            justify="left",
+        ).pack(anchor="w")
+        self.release_label = label(
+            footer, textvariable=self.release_status, bg=RAIL, color=MINT, size=11
         )
+        self.release_label.pack(anchor="w", pady=(4, 0))
 
     def build_main(self):
         main = tk.Frame(self.root, bg=PAPER)
@@ -428,10 +455,6 @@ class Dashboard:
         if self.date.get() != today:
             self.date.set(today)
 
-    def changed(self, *_):
-        self.status.set("设置待保存")
-        self.update_options()
-
     def update_options(self):
         self.enabled.set(
             f"已启用 {sum(v.get() for v in self.switches.values())} / {len(self.switches)}"
@@ -554,7 +577,7 @@ class Dashboard:
                     ("制作目标数量", self.batch),
                 ],
                 "field": [
-                    ("目标材料（多项以逗号分隔）", self.targets),
+                    ("目标材料", self.targets),
                     ("每种材料采集点数", self.count),
                 ],
                 "market": [
@@ -589,7 +612,25 @@ class Dashboard:
                     padx=(0 if col == 0 else 12, 0),
                     pady=(1, 4),
                 )
-                label(cell, title, size=12, color=SECONDARY).pack(anchor="w")
+                caption = label(cell, title, size=12, color=SECONDARY)
+                caption.pack(anchor="w")
+                if var is self.targets or var is self.food:
+                    if var is self.targets:
+                        picker = ChoiceField(
+                            cell, var, "选择目标材料", material_choices
+                        )
+                    else:
+                        picker = ChoiceField(
+                            cell,
+                            var,
+                            "选择烹饪食谱",
+                            lambda: KNOWN_FOOD_RECIPES,
+                            require_selection=lambda: not self.auto_food.get(),
+                        )
+                    picker.pack(fill="x", pady=(3, 0))
+                    caption.configure(cursor="hand2")
+                    caption.bind("<Button-1>", picker.open)
+                    continue
                 entry = tk.Entry(
                     cell,
                     textvariable=var,
@@ -606,6 +647,8 @@ class Dashboard:
                 entry.pack(fill="x", ipady=3, pady=(3, 0))
             if key == "field":
                 Switch(form, "骑乘飞行奇波", self.flight).pack(anchor="w", pady=(3, 2))
+            elif key == "home":
+                Switch(top, "自动选择合适食谱", self.auto_food).pack(side="right")
             groups = {
                 "orders": [("orders", "refresh", "produce")],
                 "field": [("gather", "approach")],

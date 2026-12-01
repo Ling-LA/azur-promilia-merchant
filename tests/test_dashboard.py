@@ -53,15 +53,58 @@ class DashboardTests(unittest.TestCase):
         s = self.panel.switches
         s["daily_labor_dispatch"].set(False)
         s["daily_ranch_dispatch"].set(False)
-        self.panel.save()
         stored = json.loads(merchant_ui.SETTINGS.read_text(encoding="utf-8"))
         self.assertFalse(stored["daily_dispatch"])
         s["daily_ranch_dispatch"].set(True)
-        self.panel.save()
         stored = json.loads(merchant_ui.SETTINGS.read_text(encoding="utf-8"))
         self.assertTrue(stored["daily_dispatch"])
         self.assertFalse(stored["daily_labor_dispatch"])
         self.assertTrue(stored["daily_ranch_dispatch"])
+
+    def test_numeric_input_debounces_and_an_invalid_value_does_not_block_other_switches(
+        self,
+    ):
+        def saved():
+            return json.loads(merchant_ui.SETTINGS.read_text(encoding="utf-8"))
+
+        value = self.panel.vars["minimum_rise_percent"]
+        initial = int(value.get())
+        final = 41 if initial != 41 else 42
+        with patch.object(self.panel, "persist", wraps=self.panel.persist) as persist:
+            value.set("")
+            value.set("4")
+            value.set(str(final))
+            persist.assert_not_called()
+            self.assertEqual(saved()["minimum_rise_percent"], initial)
+            deadline = time.monotonic() + 3
+            while self.panel.save_timer is not None and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(0.01)
+            persist.assert_called_once()
+            self.assertEqual(saved()["minimum_rise_percent"], final)
+        value.set("无法识别")
+        toggle = self.panel.switches["daily_food"]
+        toggle.set(not toggle.get())
+        self.assertEqual(saved()["minimum_rise_percent"], final)
+        self.assertEqual(saved()["daily_food"], toggle.get())
+        self.assertIn("未保存", self.panel.status.get())
+        self.assertEqual(self.panel.dirty, {"minimum_rise_percent"})
+
+    def test_window_close_flushes_in_progress_number_before_destroying_the_window(self):
+        self.panel.count.set("37")
+        self.assertIsNotNone(self.panel.save_timer)
+        at_close = []
+
+        def observe_destroy():
+            at_close.append(
+                json.loads(merchant_ui.SETTINGS.read_text(encoding="utf-8"))
+            )
+
+        with patch.object(self.root, "destroy", side_effect=observe_destroy) as destroy:
+            self.panel.close()
+        destroy.assert_called_once()
+        self.assertEqual(at_close[0]["gather_nodes"], 37)
+        self.assertIsNone(self.panel.save_timer)
 
     def test_workspaces_share_all_daily_switches_and_start_persists_them(self):
         def controls(parent):
@@ -174,6 +217,25 @@ class DashboardTests(unittest.TestCase):
         self.assertLessEqual(
             y + widget.winfo_height(), self.root.winfo_height(), widget
         )
+
+    def test_sale_steps_reach_the_panel_while_worker_is_still_running(self):
+        self.panel.start("sell")
+        path = self.panel.folder / "log.txt"
+        with path.open("w", encoding="utf-8") as log, merchant_ui.record_steps(log):
+            merchant_ui.step("扫描商品列表", "第 1 屏，已记录 8 种行情")
+            self.panel.poll()
+            self.assertTrue(self.panel.busy)
+            self.assertEqual(self.panel.stage.get(), "扫描商品列表")
+            self.assertIn("已记录 8 种行情", self.panel.log.get("1.0", "end"))
+            json.dump({"quotes": 83, "candidates": [], "sold": 0}, log, indent=2)
+            log.write("\n[18:45:09] 任务完成\n")
+        self.worker.poll.return_value = 0
+        self.panel.poll()
+        text = self.panel.log.get("1.0", "end")
+        self.assertIn("已读取 83 条行情", text)
+        self.assertIn("已售出 0 组", text)
+        self.assertNotIn('"quotes"', text)
+        self.assertIn('"quotes"', path.read_text(encoding="utf-8"))
 
     def test_all_five_pages_fit_both_normal_and_minimum_layout(self):
         for width, height in ((1170, 780), (900, 625)):

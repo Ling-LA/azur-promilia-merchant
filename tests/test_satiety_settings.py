@@ -28,9 +28,8 @@ class SatietySettingsTests(unittest.TestCase):
             merchant_tool.main(["cook", "--recipe", "玉米煎饼", "--count", "2"])
             merchant_tool.main(["feed"])
             merchant_tool.main(["kitchen-day"])
-            self.assertEqual(
-                home.cook.call_args_list, [call("惊奇爆谷", 7), call("玉米煎饼", 2)]
-            )
+            home.cook_configured.assert_called_once_with(cfg, limit=7)
+            home.cook.assert_called_once_with("玉米煎饼", 2)
             self.assertEqual(
                 home.maintain.call_args_list,
                 [call(cfg, cook_if_needed=False), call(cfg)],
@@ -72,7 +71,9 @@ class SatietySettingsTests(unittest.TestCase):
                     self.assertEqual(panel.vars["food_batch"].get(), "7")
                     panel.vars["food_target_satiety"].set("999")
                     panel.save()
-                    error.assert_called_once()
+                    self.assertIn("未保存", panel.status.get())
+                    self.assertIn("1000", panel.status.get())
+                    error.assert_not_called()
                     self.assertEqual(strategy.food_target(), 6250)
                     self.assertFalse(root.winfo_ismapped())
                 finally:

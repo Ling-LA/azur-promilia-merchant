@@ -9,7 +9,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from . import task_events
 from .facility import Unavailable
+from .food_recipes import configured_recipes, recipe_name
 from .navigation import HOME_RECEIPTS, SceneUnavailable, edges
 from .pantry_digits import pantry_digits
 from .strategy import dispatch_sites
@@ -37,6 +39,7 @@ class Home:
     def baskets(self, sources, *, pending=None):
         results = {}
         for key in sources:
+            task_events.step("检查家园产出", {"building": "建筑篮子", "ranch": "牧场篮子"}[key])
             frame = self.nav.go("hub")
             x, y = {"building": (508, 976), "ranch": (2218, 1166)}[key]
             box = (x - 65, y - 68, x + 65, y + 68)
@@ -104,6 +107,7 @@ class Home:
         results = self.baskets(sources)
         if "building" in sources:
             names = {"buildings": "建筑列表", "farm": "耕作小屋"}
+            task_events.step("检查家园设施", "建筑列表与耕作小屋")
             for scene, received in self.fac.collect_home_outputs().items():
                 results[names[scene]] = "已收取" if received else "无可收取产出"
         labor, ranch = dispatch_sites(cfg, legacy_default=False)
@@ -117,8 +121,10 @@ class Home:
         dispatch = Dispatch(self.r)
         result = {}
         if labor:
+            task_events.step("检查奇波派遣", "劳作管理")
             result["劳作管理"] = dispatch.fill("labor_management")
         if ranch:
+            task_events.step("检查奇波派遣", "牧场管理")
             result["牧场管理"] = dispatch.fill("ranch_management")
         return result
 
@@ -307,6 +313,7 @@ class Home:
         return plan
 
     def fill(self, target):
+        task_events.step("补充餐桌", f"目标饱腹值 {target}")
         frame = self.nav.go("dining")
         value, capacity = self.settled_table_amount(frame)
         target = min(target, capacity)
@@ -398,26 +405,31 @@ class Home:
             raise SceneUnavailable("烹饪锅的「全部」页签未选中")
         return frame
 
+    def recipe_cards(self, frame):
+        for column in range(5):
+            x = 690 + column * 171
+            for label, (cx, cy) in self.nav.labels(frame, (x, 331, x + 168, 1225)):
+                if cy - 52 >= 331:
+                    yield label, (cx, cy - 52)
+
     def recipe(self, name):
         frame = self.kitchen()
-        name = name.removeprefix("普通")
+        name = recipe_name(name)
         self.g.scroll(1220, 803, 35)
         self.g.sleep(0.45)
         previous = None
         for _ in range(24):
             frame, _ = self.nav.wait({"kitchen"})
             selected, stock, _ = self.fac.product(frame)
-            if selected.removeprefix("普通") == name and stock is not None:
+            if recipe_name(selected) == name and stock is not None:
                 return frame, selected, stock
-            for i in range(5):
-                x = 690 + i * 171
-                for label, (cx, cy) in self.nav.labels(frame, (x, 331, x + 168, 1225)):
-                    if label == name:
-                        self.nav.click(cx, cy - 52)
-                        frame, _ = self.nav.wait({"kitchen"})
-                        selected, stock, _ = self.fac.product(frame)
-                        if selected.removeprefix("普通") == name and stock is not None:
-                            return frame, selected, stock
+            for label, xy in self.recipe_cards(frame):
+                if recipe_name(label) == name:
+                    self.nav.click(*xy)
+                    frame, _ = self.nav.wait({"kitchen"})
+                    selected, stock, _ = self.fac.product(frame)
+                    if recipe_name(selected) == name and stock is not None:
+                        return frame, selected, stock
             small = miniature(frame.crop((686, 348, 1578, 1227)))
             if previous is not None and difference(small, previous) < 1.1:
                 break
@@ -650,9 +662,7 @@ class Home:
             previous = quantity
         raise SceneUnavailable("烹饪份数未得到连续两帧确认")
 
-    def cook(self, name, limit=None, deficit=None):
-        f, selected, starting = self.recipe(name)
-        before = starting
+    def collect_ready_food(self, f, selected, before):
         claimed = False
         # A completed slot may contain a different recipe or quality of food.
         # Verify receipt against the actual queue. Only credit the selected stock.
@@ -662,6 +672,129 @@ class Home:
                 break
             f, before = self.claim_food(f, selected, before, ready)
             claimed = True
+        return f, before, claimed
+
+    def food_preview(self, f, selected, before):
+        # Ingredient denominators reflect the current preview quantity.
+        self.nav.click(1700, 1085)
+        f, units = self.kitchen_quantity(selected, before)
+        if units != 1:
+            raise SceneUnavailable("烹饪锅未切到一份，无法核算食材")
+        raw = self.ocr.fields(f, {"value": ((1674, 764, 2210, 838), False)})["value"]
+        effect = re.search(r"奇波饱腹值[+＋](\d+)", raw)
+        if not effect or int(effect[1]) == 0:
+            raise Unavailable(f"无法核对 {selected} 的奇波饱腹值")
+        req = self.fac.materials(f)
+        return f, int(effect[1]), min(have // each for _, (have, each) in req)
+
+    def cooking_candidates(self, names):
+        """Visit the visible cards once, yielding only verified kitchen selections."""
+        seen = set()
+        self.g.scroll(1220, 803, 35)
+        self.g.sleep(0.45)
+        previous = None
+        for _ in range(24):
+            frame, _ = self.nav.wait({"kitchen"})
+            page = miniature(frame.crop((686, 348, 1578, 1227)))
+            if previous is not None and difference(page, previous) < 1.1:
+                break
+            previous = page
+            selected, stock, _ = self.fac.product(frame)
+            current = recipe_name(selected)
+            if current and current not in seen and (not names or current in names) and stock is not None:
+                seen.add(current)
+                yield frame, selected, stock
+            for label, click in self.recipe_cards(frame):
+                title = recipe_name(label)
+                if title in seen or (names and title not in names):
+                    continue
+                if not names and not re.search(r"[\u3400-\u9fff]", title):
+                    continue
+                self.nav.click(*click)
+                preview, _ = self.nav.wait({"kitchen"})
+                selected, stock, _ = self.fac.product(preview)
+                if title == recipe_name(selected) and stock is not None:
+                    seen.add(title)
+                    yield preview, selected, stock
+            if names and seen.issuperset(names):
+                break
+            self.g.scroll(1220, 803, -3)
+            self.g.sleep(0.5)
+
+    def cook_auto(self, names, limit=None, deficit=None, *, rank=True):
+        names = list(dict.fromkeys(recipe_name(name) for name in names))
+        task_events.step("挑选烹饪食谱", "核对食谱的每份饱腹值、现有食材与可制份数")
+        f = self.kitchen()
+        collected = 0
+        if self.fac.ready(f) is not None:
+            selected, starting, _ = self.fac.product(f)
+            if not selected or starting is None:
+                raise SceneUnavailable("领取锅中成品前未能核实当前食谱库存")
+            f, after, claimed = self.collect_ready_food(f, selected, starting)
+            if not names or recipe_name(selected) in names:
+                collected = after - starting
+            if claimed and (deficit is not None or limit is None or collected >= limit):
+                return collected
+        if self.fac.active(f):
+            if collected:
+                return collected
+            raise Unavailable("烹饪锅已有进行中的队列，本轮保留现有生产任务")
+
+        if limit is not None:
+            limit -= collected
+        winner = best = None
+        for frame, selected, stock in self.cooking_candidates(names):
+            name = recipe_name(selected)
+            try:
+                _, effect, available = self.food_preview(frame, selected, stock)
+            except Unavailable as exc:
+                task_events.step("核对食谱", f"{name}：{exc}", state="跳过")
+                continue
+            if available > 1:
+                self.nav.click(2215, 1085)
+                _, maximum = self.kitchen_quantity(selected, stock)
+                available = min(available, maximum)
+            if available < 1:
+                task_events.step("核对食谱", f"{name} 食材不足", state="跳过")
+                continue
+            portions = min(available, limit) if limit is not None else available
+            order = names.index(name) if names else 0
+            if deficit is not None:
+                portions = min(portions, math.ceil(deficit / effect))
+                nutrition = portions * effect
+                score = (max(0, deficit - nutrition), max(0, nutrition - deficit), portions, order)
+            else:
+                score = (-portions, -effect, order)
+            if not rank:
+                score = (order,)
+            task_events.step("核对食谱", f"{name} 每份饱腹 +{effect}，现场可制 {available} 份")
+            if best is None or score < best:
+                best, winner = score, name
+            if not rank and order == 0:
+                break
+        if winner is None:
+            raise Unavailable("锅中未找到食材和饱腹值均可核实的可制作食谱")
+        task_events.step("选定烹饪食谱", winner)
+        # Reopen the winning card and repeat all ingredient, quantity and receipt checks.
+        return collected + self.cook(winner, limit=limit, deficit=deficit)
+
+    def cook_configured(self, cfg, limit=None, deficit=None):
+        names = configured_recipes(cfg)
+        auto = cfg.get("food_auto_select", False)
+        if not names and not auto:
+            raise Unavailable("请选择烹饪食谱")
+        if len(names) == 1:
+            if deficit is None:
+                return self.cook(names[0], limit)
+            if limit is None:
+                return self.cook(names[0], deficit=deficit)
+            return self.cook(names[0], limit, deficit=deficit)
+        return self.cook_auto(names, limit=limit, deficit=deficit, rank=auto)
+
+    def cook(self, name, limit=None, deficit=None):
+        task_events.step("检查烹饪食谱", name)
+        f, selected, starting = self.recipe(name)
+        f, before, claimed = self.collect_ready_food(f, selected, starting)
         collected = before - starting
         if claimed and deficit is not None:
             return collected
@@ -671,21 +804,12 @@ class Home:
             if collected:
                 return collected
             raise Unavailable("烹饪锅已有进行中的队列，本轮保留现有生产任务")
-        raw = self.ocr.fields(f, {"value": ((1674, 764, 2210, 838), False)})["value"]
-        effect = re.search(r"饱腹值[+＋](\d+)", raw)
-        if not effect or int(effect[1]) == 0:
-            raise Unavailable(f"无法核对 {name} 的奇波饱腹值")
-        # Ingredient denominators reflect the current preview quantity.
-        self.nav.click(1700, 1085)
-        f, units = self.kitchen_quantity(selected, before)
-        if units != 1:
-            raise SceneUnavailable("烹饪锅未切到一份，无法核算食材")
-        req = self.fac.materials(f)
-        amount = min(have // each for _, (have, each) in req)
+        f, effect, amount = self.food_preview(f, selected, before)
+        units = 1
         if limit is not None:
             amount = min(amount, limit - collected)
         if deficit is not None:
-            amount = min(amount, math.ceil(deficit / int(effect[1])))
+            amount = min(amount, math.ceil(deficit / effect))
         if not amount:
             self.r.log(f"{selected} 的食材不足，本轮已领取 {collected} 份", flush=True)
             return collected
@@ -708,6 +832,7 @@ class Home:
                 f, units = self.kitchen_quantity(selected, before)
         if units != amount or amount <= 0:
             raise SceneUnavailable("烹饪份数或食谱发生变化")
+        task_events.step("开始烹饪", f"{selected} × {amount}")
         self.fac.do(
             "cook",
             {"item": selected, "count": amount, "before": before},
@@ -717,6 +842,7 @@ class Home:
                 and (self.fac.active(fr) or self.fac.ready(fr) is not None)
             ),
         )
+        task_events.step("等待烹饪完成", f"{selected} × {amount}", state="等待中")
         deadline = time.monotonic() + max(180, amount * 30)
         while time.monotonic() < deadline:
             self.r.check_day()
@@ -729,6 +855,7 @@ class Home:
         raise Unavailable(f"{selected} 已入队 {amount} 份，本轮等待结束时仍在制作")
 
     def maintain(self, cfg, *, cook_if_needed=True):
+        task_events.step("读取餐桌饱腹值", "识别家园中枢的饱腹值与容量")
         value, cap = self.hub_food_level()
         target = min(cap, int(cfg.get("food_target_satiety", 4000)))
         result = {
@@ -752,9 +879,7 @@ class Home:
                 if not cook_if_needed:
                     raise Unavailable("现有食物不足以补足目标")
                 claims = self.food_claims
-                made = self.cook(
-                    cfg.get("food_recipe", "惊奇爆谷"), deficit=target - value
-                )
+                made = self.cook_configured(cfg, deficit=target - value)
                 result["已制作"] += made
                 if not made and self.food_claims == claims:
                     raise Unavailable("食材不足，未能继续制作")

@@ -8,6 +8,7 @@ from datetime import datetime
 import cv2
 import numpy as np
 
+from . import task_events
 from .combat import CombatEncounter
 from .facility import Facility, FieldSource, NoUsableSource, RecipeEntryMoved, SupplyDisabled, Unavailable
 from .field import Field, FieldTargetUnavailable, Sprite, ground_resource, health_bars
@@ -23,6 +24,7 @@ from .ocr import OCRUnavailable
 from .routes import recipes, replay
 from .store import GAME_ZONE, next_game_reset
 from .strategy import (
+    assess_sale,
     complete_order,
     expand_recipe,
     has_free_refresh_control,
@@ -346,6 +348,7 @@ class Runner:
 
     def sale_reservations(self):
         self.check_day()
+        task_events.step("核对订单预留", "读取当日订单所需材料")
         board = self.board()
         self.check_day()
         quota = board.get("quota")
@@ -367,6 +370,7 @@ class Runner:
         return cards
 
     def board(self, slot=None):
+        task_events.step("读取订单看板", "核对全部卡位和配额" if slot is None else f"核对第 {slot + 1} 张订单")
         self.nav.go("orders")
         self.order_stock.clear()
         opened = self.nav.board_entries != self.last_board_entry
@@ -916,6 +920,8 @@ class Runner:
 
     def page(self, page):
         self.nav.go(page)
+        if page == "market":
+            task_events.step("核实市场界面", "已进入交易市场，读取商品栏和本周额度")
         state = self.read()
         if state["scene"] != page:
             raise Stopped("页签切换未生效")
@@ -1009,6 +1015,7 @@ class Runner:
         if ingredient is not None and limit is None:
             raise ValueError("制作中间原料时需要指定数量")
         self.check_day()
+        task_events.step("核对补料来源", need["item"])
         gather = (
             self.gather_shortage if self.cfg.get("auto_field_supply", True) else None
         )
@@ -1226,6 +1233,7 @@ class Runner:
     def reconcile(self):
         row = self.db.pending()
         if row:
+            task_events.step("复核未决流水", f"流水 {row['id']}")
             payload = json.loads(row["payload"])
             if row["kind"] == "dispatch":
                 from .dispatch import Dispatch
@@ -1972,6 +1980,7 @@ class Runner:
     ):
         if refresh_limit is not None and (not refresh_only or refresh_limit < 1):
             raise ValueError("单次任务的刷新上限必须为正整数，且仅适用于刷新任务")
+        task_events.step("进入订单看板", "检查可刷新的订单" if refresh_only else "检查订单和材料缺口")
         self.page("orders")
         blocked = set()
         policy_deferred = set()
@@ -2176,6 +2185,10 @@ class Runner:
                     snapshot = self.merge_board_view(state, fresh)
                 continue
             self.log(f"{card['name']} · {card['reward']} · {action}", flush=True)
+            task_events.step(
+                {"submit": "提交订单", "refresh": "刷新订单", "supply": "补齐订单材料"}[action],
+                f"第 {slot + 1} 张 · {card['name']} · 报酬 {card['reward']}",
+            )
             if action == "supply":
                 if need:
                     need = fresh_card["needs"][card["needs"].index(need)]
@@ -2315,11 +2328,13 @@ class Runner:
         moved = False
         probed = False
         stationary = 0
-        for _ in range(64):
+        for attempt in range(64):
             self.scroll(48, alternate=bool(stationary))
             frame, after = self.market_list_frame()
             if not same_market_position(position, after):
                 position, moved, stationary = after, True, 0
+                if attempt == 0 or (attempt + 1) % 5 == 0:
+                    task_events.step("定位列表顶部", f"已向上翻动 {attempt + 1} 次，正在核对首行位置")
                 continue
             at_top = market_first_row_aligned(after)
             if at_top and (moved or not market_last_row_clipped(after)):
@@ -2364,25 +2379,46 @@ class Runner:
     def market_offers(self, uncertain, protected, only):
         quote_day = self.db.day
         samples = defaultdict(Counter)
-        for state in self.pages():
-            for p in market_products(state):
+        task_events.step("市场扫描", "定位商品列表顶部，读取首屏报价")
+        for page, state in enumerate(self.pages(), 1):
+            previous = len(samples)
+            products = list(market_products(state))
+            for p in products:
                 samples[p["name"]][p["price"], p["qty"], p["rise"]] += 1
+            task_events.step(
+                "市场扫描",
+                f"第 {page} 屏读到 {len(products)} 张完整商品卡，"
+                f"新增 {len(samples) - previous} 种，累计 {len(samples)} 种",
+            )
         inventory, offers = [], []
+        skipped = Counter()
+        task_events.step("筛选商品", f"比对 {len(samples)} 种商品的报价、库存预留和出售门槛")
         for name, votes in samples.items():
             ranking = votes.most_common(2)
             if len(ranking) > 1 and ranking[0][1] == ranking[1][1]:
+                skipped["多次报价不一致"] += 1
                 continue
             price, qty, rise = ranking[0][0]
             product = dict(name=name, price=price, qty=qty, rise=rise)
             inventory.append(product)
-            value = sale_value(product, self.db, self.cfg, uncertain, protected)
-            if value and (not only or name == only):
+            if only and name != only:
+                skipped["非指定商品"] += 1
+                continue
+            value, reason = assess_sale(product, self.db, self.cfg, uncertain, protected)
+            if value:
                 offers.append(dict(name=name, price=price, qty=qty, total=value))
+            elif reason:
+                skipped[reason] += 1
         self.check_day()
         if not inventory:
             raise NoMarketQuotes("完整扫描没有得到可核对的商品")
         self.db.prices(inventory, day=quote_day)
         offers.sort(key=lambda p: (p["total"], p["name"]), reverse=True)
+        detail = f"已记录 {len(inventory)} 种行情，符合条件 {len(offers)} 组"
+        if skipped:
+            reasons = "、".join(f"{reason} {n} 种" for reason, n in skipped.items())
+            detail += f"。跳过 {sum(skipped.values())} 种（{reasons}）"
+        task_events.step("筛选商品", detail, state="成功")
         return len(inventory), offers, state
 
     def verify_market_cart(self, before, product, target):
@@ -2466,6 +2502,7 @@ class Runner:
         if execute and only is None:
             only = self.cfg.get("sale_only")
         sold = 0
+        task_events.step("进入市场", "打开交易市场，准备核对待售商品" if execute else "打开交易市场，准备扫描行情")
         self.page("market")
         protected, uncertain = reserved_for_orders(
             self.unsolved if pending else [], self.routes
@@ -2487,9 +2524,11 @@ class Runner:
                     )
                     deferred = {p["name"]: p for p in report if p["name"] in deferred}
                     report = [p for p in report if p["name"] not in deferred]
-                except NoMarketQuotes:
+                except NoMarketQuotes as error:
                     if not sold:
+                        task_events.step("市场扫描", str(error), state="失败")
                         raise
+                    task_events.step("市场扫描", f"已成交 {sold} 组，复扫暂未读到有效报价", state="重试")
                     return {
                         "sold": sold,
                         "quotes": quote_count,
@@ -2498,6 +2537,7 @@ class Runner:
                     }
             if not execute or not report:
                 if deferred:
+                    task_events.step("市场出售", f"已成交 {sold} 组，另有 {len(deferred)} 组已撤回，待重新核对", state="重试")
                     return dict(
                         quotes=quote_count,
                         sold=sold,
@@ -2505,9 +2545,14 @@ class Runner:
                         deferred=list(deferred.values()),
                         paused="本轮待售金额未能核对，已确认空栏，稍后重试",
                     )
+                if execute:
+                    task_events.step("市场出售", f"本轮已成交 {sold} 组，已无符合条件的待售商品", state="成功" if sold else "跳过")
+                else:
+                    task_events.step("市场扫描", f"只读扫描完成，已记录 {quote_count} 种行情，候选 {len(report)} 组", state="成功")
                 return {"quotes": quote_count, "candidates": report, "sold": sold}
             week = state.get("week")
             if not week:
+                task_events.step("市场出售", "本周额度未读清，等候重新核对", state="重试")
                 return {
                     "quotes": quote_count,
                     "candidates": report,
@@ -2516,13 +2561,16 @@ class Runner:
                 }
             target = next((p for p in report if p["total"] <= week[1] - week[0]), None)
             if not target:
+                task_events.step("市场出售", f"本周剩余额度 {week[1] - week[0]}，不足以出售任何候选整组", state="跳过")
                 return {
                     "quotes": quote_count,
                     "candidates": report,
                     "paused": "剩余周额度不足",
                 }
             matched = False
-            for state in self.pages():
+            stack = f"{target['name']} ×{target['qty']}，单价 {target['price']}，应收 {target['total']}"
+            task_events.step("售前复核", f"已成交 {sold} 组，正在定位 {stack}")
+            for page, state in enumerate(self.pages(), 1):
                 self.check_day()
                 product = next(
                     (p for p in market_products(state) if p["name"] == target["name"]),
@@ -2531,11 +2579,17 @@ class Runner:
                 if not product:
                     continue
                 if not state["max_mode"] or state["income"] != 0:
+                    task_events.step("售前复核", "须核实最大模式和空待售栏", state="停止")
                     raise Stopped("自动出售需要空的待售栏和最大模式")
                 if (
                     not state["week"]
                     or state["week"][1] - state["week"][0] < target["total"]
                 ):
+                    task_events.step(
+                        "市场出售",
+                        "重新定位商品时未读到周额度" if not state["week"] else "重新定位商品后周额度不足",
+                        state="重试" if not state["week"] else "跳过",
+                    )
                     return {
                         "quotes": quote_count,
                         "candidates": report,
@@ -2569,17 +2623,21 @@ class Runner:
                     or sale_value(match, self.db, self.cfg, uncertain, protected)
                     != target["total"]
                 ):
+                    task_events.step("售前复核", f"{target['name']} 的商品、价格、额度或待售栏状态已变化", state="停止")
                     raise Stopped("出售前商品或价格已变化")
                 self.check_day(before_transaction=True)
                 if self.steps >= self.cfg["maximum_actions_per_run"]:
                     raise Stopped("本轮已达到操作预算")
                 self.facility.click(match["x"], match["y"])
+                task_events.step("待售核对", f"已在第 {page} 屏选中 {stack}，核对待售栏金额")
                 if not self.verify_market_cart(before, match, target):
                     deferred[target["name"]] = target
                     report.remove(target)
+                    task_events.step("待售核对", f"{target['name']} 金额未核实，本组已撤回并暂缓", state="跳过")
                     break
                 try:
                     self.check_day(before_transaction=True)
+                    task_events.step("提交出售", f"待售栏已核实 {stack}，提交并等待回执")
                     self.transact(
                         "sell",
                         dict(**target, week=state["week"][0], balance=state["balance"]),
@@ -2591,8 +2649,10 @@ class Runner:
                     raise
                 sold += 1
                 if limit is not None and sold >= limit:
+                    task_events.step("市场出售", f"已核实成交 {sold} 组，达到本次组数上限", state="成功")
                     return {"quotes": quote_count, "sold": sold, "last_sale": target}
                 report.remove(target)
                 break
             if not matched:
+                task_events.step("售前复核", f"再次扫描未定位到 {target['name']}", state="停止")
                 raise Stopped("二次核对时找不到目标商品")

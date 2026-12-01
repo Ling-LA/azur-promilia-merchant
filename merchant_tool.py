@@ -17,6 +17,7 @@ from merchant.ocr import OCR, OCRUnavailable
 from merchant.routes import teach
 from merchant.store import GAME_ZONE, HOME_RETRY, Ledger, next_game_reset
 from merchant.strategy import dispatch_sites, food_target, policy
+from merchant.task_events import step
 from merchant.vision import ROOT, Reader
 from merchant.window import (
     FocusLost,
@@ -462,6 +463,7 @@ def main(argv):
         )
         return
     if args.command == "pending":
+        step("读取待核对流水")
         row = db.pending()
         show(dict(row) if row else [])
         return
@@ -469,6 +471,7 @@ def main(argv):
         if args.command == "resolve":
             db.finish(args.id, args.outcome, "用户在游戏内核对")
             return
+        step("连接游戏窗口", "定位客户端并初始化中文识别")
         game = Game()
         reader = Reader(OCR())
         if args.command == "teach":
@@ -492,6 +495,7 @@ def main(argv):
             )
             return
         try:
+            step("切换游戏前台", "等待游戏窗口就绪")
             game.focus()
         except FocusLost:
             if args.command not in {"watch", "dispatch"}:
@@ -514,6 +518,7 @@ def main(argv):
                 except FocusLost:
                     wait_for_daily_check(game, datetime.now(GAME_ZONE))
         runner = Runner(game, reader, db, cfg)
+        step("检查未完成流水")
         runner.reconcile()
         home = Home(runner)
         if args.command in {"collect-buildings", "collect-ranch"}:
@@ -524,12 +529,13 @@ def main(argv):
             )
             return
         if args.command == "cook":
-            show(
-                home.cook(
-                    args.recipe or cfg.get("food_recipe", "惊奇爆谷"),
-                    args.count or cfg.get("food_batch", 8),
-                )
+            limit = args.count or cfg.get("food_batch", 8)
+            result = (
+                home.cook(args.recipe, limit)
+                if args.recipe is not None
+                else home.cook_configured(cfg, limit=limit)
             )
+            show(result)
             return
         if args.command == "feed":
             show(home.maintain(cfg, cook_if_needed=False))
@@ -640,7 +646,10 @@ if __name__ == "__main__":
             menu() if interactive else [a for a in sys.argv[1:] if a != "--from-menu"]
         )
         if argv:
-            main(argv)
+            from merchant.updater import application_session
+
+            with application_session(ROOT):
+                main(argv)
     except (
         RuntimeError,
         ValueError,

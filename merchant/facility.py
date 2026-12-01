@@ -6,6 +6,7 @@ import numpy as np
 import cv2
 from PIL import Image
 
+from . import task_events
 from .navigation import COLLECTION_RECEIPTS
 from .vision import ASSETS, ROOT, difference, ink, miniature, numeric
 from .window import Stopped
@@ -1145,6 +1146,7 @@ class Facility:
                 if self.active(frame):
                     if waiting_since is None:
                         waiting_since = time.monotonic()
+                        task_events.step("等待工坊队列", item, state="等待中")
                         log(f"{item} 工坊队列进行中，留在工坊等待领取。", flush=True)
                     if time.monotonic() - waiting_since >= 3600:
                         raise Unavailable(f"{item} 的工坊队列一小时仍未完成")
@@ -1193,6 +1195,7 @@ class Facility:
                 else:
                     self.select_batches(item, stock, 1, 1, stay=True)
                 check()
+                task_events.step("开始制作", f"{item} × {batches}")
                 self.do(
                     "craft",
                     {"item": item, "batches": batches, "stock_before": stock},
