@@ -12,13 +12,16 @@ class SatietyTarget(unittest.TestCase):
         self.home = Home(Mock())
         self.home.nav.wait.return_value = (Mock(), "dining")
 
-    def test_real_hub_skips_dining_at_all_client_sizes(self):
-        with open_calibration("dispatch-hub-4138.png") as original:
-            full = original.convert("RGB")
+    def use_real_reader(self):
         ocr = OCR()
         self.addCleanup(ocr.close)
         self.home.reader = Reader(ocr)
         self.home.ocr = ocr
+
+    def test_real_hub_skips_dining_at_all_client_sizes(self):
+        with open_calibration("dispatch-hub-4138.png") as original:
+            full = original.convert("RGB")
+        self.use_real_reader()
         for size in ((2560, 1440), (1920, 1080), (1280, 720), (960, 540)):
             frame = full.resize(size).resize(full.size)
             self.home.nav.reset_mock()
@@ -29,7 +32,10 @@ class SatietyTarget(unittest.TestCase):
             self.assertFalse(result["retry"])
             self.home.nav.go.assert_called_once_with("hub")
             self.home.nav.click.assert_not_called()
+
+    def test_real_pantry_is_read_at_all_client_sizes(self):
         with open_calibration("house-table.png") as table:
+            self.use_real_reader()
             for size in ((2560, 1440), (1920, 1080), (1280, 720), (960, 540)):
                 self.assertEqual(
                     self.home.pantry(table.resize(size).resize(table.size)),

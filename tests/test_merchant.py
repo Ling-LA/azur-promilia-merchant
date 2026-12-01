@@ -951,7 +951,10 @@ class ScreenTests(unittest.TestCase):
     def test_small_stock_badges_with_touching_digits(self):
         page = Image.new("RGB", (1741, 1160))
         for sample, count in ((0, 36), (19, 2935), (59, 343), (83, 18), (104, 8)):
-            with self.subTest(sample=sample), open_calibration(f"bag/{sample:03}.png") as image:
+            with (
+                self.subTest(sample=sample),
+                open_calibration(f"bag/{sample:03}.png") as image,
+            ):
                 small = image.resize(
                     (round(image.width / 2), round(image.height / 2)),
                     Image.Resampling.LANCZOS,

@@ -10,12 +10,11 @@ from tests.calibration_frames import open_calibration
 
 
 class RoofFlightReplay(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.roof = []
-        for index in (120, 121, 122, 123):
+    def load_roof(self, count):
+        self.roof = []
+        for index in range(120, 120 + count):
             with open_calibration(f"terrain-live-111523/frame-{index:03}.jpg") as image:
-                cls.roof.append(normalize_frame(image.convert("RGB")))
+                self.roof.append(normalize_frame(image.convert("RGB")))
 
     def setUp(self):
         self.f = Field(Mock(), Mock(), Mock())
@@ -40,6 +39,7 @@ class RoofFlightReplay(unittest.TestCase):
         return [call.args[:2] for call in self.f.g.hold.call_args_list]
 
     def test_logged_153_metre_hover_has_fixed_terrain_despite_flapping_wings(self):
+        self.load_roof(4)
         self.f.flying = Field.flying.__get__(self.f)
         self.assertTrue(all(self.f.flying(frame) for frame in self.roof))
         for a, b in zip(self.roof, self.roof[1:]):
@@ -53,12 +53,14 @@ class RoofFlightReplay(unittest.TestCase):
         self.f.clear_flight_origin.assert_called_once()
 
     def test_no_response_to_pure_rise_or_short_retreat_marks_origin_only(self):
+        self.load_roof(4)
         self.f.nav.wait.side_effect = [(self.roof[i], "world") for i in (1, 2, 3, 3)]
         with self.assertRaises(FlightOriginBlocked):
             self.run_escape()
         self.assertEqual(self.keys(), [("SPACE", 0.85), (("S", "A"), 0.48)])
 
     def test_rise_after_backing_out_requires_independent_terrain_and_badge_motion(self):
+        self.load_roof(3)
         backed = ImageChops.offset(self.roof[2], 24, 8)
         lifted = ImageChops.offset(backed, 0, 32)
         self.f.nav.wait.side_effect = [
@@ -79,6 +81,7 @@ class RoofFlightReplay(unittest.TestCase):
         )
 
     def test_lost_badge_mount_or_interrupt_never_authorises_retreat(self):
+        self.load_roof(2)
         for failure in ("marker", "mount", "interrupt"):
             with self.subTest(failure=failure):
                 self.f.g.hold.reset_mock()
