@@ -1,0 +1,42 @@
+$ErrorActionPreference = "Stop"
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
+$op = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.IsGenericMethod -and $_.GetGenericArguments().Count -eq 1 -and
+    $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+function Wait-Operation($operation, [Type]$resultType) {
+    $task = $op.MakeGenericMethod($resultType).Invoke($null, @($operation))
+    $task.GetAwaiter().GetResult()
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("zh-Hans"))
+while ($null -ne ($path = [Console]::ReadLine())) {
+    $stream = $null
+    $bitmap = $null
+    try {
+        if (!$engine) { throw "Install the Windows Simplified Chinese OCR language feature." }
+        $file = Wait-Operation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
+        $stream = Wait-Operation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bitmap = Wait-Operation ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $result = Wait-Operation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+        $words = @(foreach ($line in $result.Lines) {
+            foreach ($word in $line.Words) {
+                $r = $word.BoundingRect
+                ,@($word.Text, $r.X, $r.Y, $r.Width, $r.Height)
+            }
+        })
+        [Console]::WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{words=$words}))
+    } catch {
+        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{error=$_.Exception.Message}))
+    } finally {
+        if ($bitmap) { $bitmap.Dispose() }
+        if ($stream) { $stream.Dispose() }
+    }
+}

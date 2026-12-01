@@ -1,0 +1,13 @@
+{
+  "high_order_reward": 100000,
+  "daily_refresh_limit": 6,
+  "minimum_rise_percent": 30,
+  "history_days": 14,
+  "minimum_stack_income": 500,
+  "keep_stock": {},
+  "sell_while_orders_pending": [],
+  "day_starts_at_hour": 4,
+  "maximum_actions_per_run": 100,
+  "production_wait_seconds": 15,
+  "food_target_satiety": 4000
+}

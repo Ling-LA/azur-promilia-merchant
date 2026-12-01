@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/
+/profiles/routes/
+.env
+.ruff_cache/
+.pytest_cache/
+.venv/
