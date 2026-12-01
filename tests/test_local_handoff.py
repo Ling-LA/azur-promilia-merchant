@@ -145,14 +145,18 @@ class LocalHandoffTests(unittest.TestCase):
 
     def test_cleared_marker_alone_cannot_identify_a_neighbour_after_scene_motion(self):
         self.add_static_terrain()
-        self.screen = ImageChops.offset(self.one, 24, 12)
+        panorama = ImageChops.offset(self.one, 24, 12)
         for box in ((56, 68, 283, 296), (1418, 716, 1741, 873)):
-            self.screen.paste(self.one.crop(box), box[:2])
+            panorama.paste(self.one.crop(box), box[:2])
+        partial = self.one.copy()
+        partial.paste(self.one.crop((0, 300, 2300, 690)), (76, 350))
         self.far = None
-        self.assertIsNone(local_sibling_after_handoff(
-            self.f, "硬木", self.sprite, self.reached, self.two, PickupFeedback.CLEARED
-        ))
-        self.game.hold.assert_not_called()
+        for shift, self.screen in (("full", panorama), ("partial", partial)):
+            with self.subTest(shift=shift):
+                self.assertIsNone(local_sibling_after_handoff(
+                    self.f, "硬木", self.sprite, self.reached, self.two, PickupFeedback.CLEARED
+                ))
+                self.game.hold.assert_not_called()
 
     def test_jitter_around_the_original_near_pin_cannot_be_used_as_a_handoff(self):
         self.screen = self.one

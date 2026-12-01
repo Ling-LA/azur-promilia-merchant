@@ -96,11 +96,16 @@ class ChoiceSources(unittest.TestCase):
         root.update()
         dialog = field.dialog
         click(dialog.options["红果"][1])
-        click(dialog.apply)
+        self.assertEqual(dialog.selected, ["旧材料", "月麻", "红果"])
+        dialog.apply.focus_force()
+        root.update()
+        dialog.apply.event_generate("<KeyPress-Return>")
+        root.update()
         self.assertEqual(split_names(target.get()), ["旧材料", "月麻", "红果"])
         click(field.preview)
         dialog = field.dialog
-        click(dialog.clear)
+        click(dialog.options["红果"][1])
+        self.assertEqual(dialog.selected, ["旧材料", "月麻"])
         dialog.focus_force()
         root.update()
         dialog.event_generate("<Escape>")

@@ -292,7 +292,9 @@ class LocalSibling:
             if (
                 field.marker(frame, sprite) is None
                 and stationary_minimap(self.reference, frame)
-                and world_motion(self.reference, frame).state == "still"
+                and world_motion(
+                    self.reference, frame, require_unchanged_regions=True
+                ).state == "still"
             ):
                 return self.marker
             return None

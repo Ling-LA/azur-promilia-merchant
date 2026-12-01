@@ -205,7 +205,11 @@ class DashboardSettings(unittest.TestCase):
             mocks.enter_context(
                 patch.object(merchant_tool, "run_daily", side_effect=daily)
             )
-            mocks.enter_context(patch.dict(os.environ))
+            previous_stop_file = os.environ.get("MERCHANT_STOP_FILE")
+            if previous_stop_file is None:
+                mocks.callback(os.environ.pop, "MERCHANT_STOP_FILE", None)
+            else:
+                mocks.callback(os.environ.__setitem__, "MERCHANT_STOP_FILE", previous_stop_file)
             self.assertEqual(merchant_ui.worker(folder), 0)
             snapshot.unlink()
             self.assertEqual(merchant_ui.worker(folder), 0)

@@ -105,7 +105,7 @@ def marker_displacement(before, after, old, new):
     return float(4 * np.linalg.norm(new_xy - expected))
 
 
-def world_motion(previous, current):
+def world_motion(previous, current, *, require_unchanged_regions=False):
     """Return background motion in 640x360 pixels, or unknown for weak evidence.
 
     Use consecutive world views. Character motion and camera rotation can both
@@ -120,7 +120,19 @@ def world_motion(previous, current):
     before, after = world_gray(previous), world_gray(current)
     points, groups = [], []
     for region, (x, y, right, bottom) in enumerate(REGIONS):
-        corners = cv2.goodFeaturesToTrack(before[y:bottom, x:right], 16, 0.035, 5)
+        patch = before[y:bottom, x:right]
+        if require_unchanged_regions:
+            # After a badge vanishes, unchanged areas cannot outvote a moved
+            # or replaced hillside. Compare the texture at fixed coordinates
+            # even when a displaced patch loses all its optical-flow matches.
+            current_patch = after[y:bottom, x:right]
+            contrasts = (patch.std(), current_patch.std())
+            if max(contrasts) >= 6 and (
+                min(contrasts) < 4
+                or cv2.matchTemplate(patch, current_patch, cv2.TM_CCOEFF_NORMED)[0, 0] < 0.75
+            ):
+                return MotionEvidence("unknown", None, 0)
+        corners = cv2.goodFeaturesToTrack(patch, 16, 0.035, 5)
         if corners is not None:
             points.append(corners + np.float32((x, y)))
             groups.extend([region] * len(corners))

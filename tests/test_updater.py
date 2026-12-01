@@ -318,7 +318,7 @@ class UpdaterTests(unittest.TestCase):
         app = self.write("merchant_ui.py", b"initial")
 
         def git(*args):
-            return subprocess.run(
+            result = subprocess.run(
                 [
                     "git",
                     "-c",
@@ -328,8 +328,10 @@ class UpdaterTests(unittest.TestCase):
                     *args,
                 ],
                 cwd=self.root,
-                check=True,
                 capture_output=True,
+            )
+            self.assertEqual(
+                result.returncode, 0, result.stderr.decode("utf-8", "replace")
             )
 
         git("init", "-q")
