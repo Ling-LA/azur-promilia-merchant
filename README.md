@@ -12,7 +12,7 @@ Windows 前台工具，通过游戏画面读取订单、配方、采集设施和
 
 ## 开始使用
 
-从 [GitHub Releases](https://github.com/Ling-LA/azur-promilia-merchant/releases/latest) 下载并解压 `azur-promilia-merchant-版本号.zip`，也可以克隆仓库。在 Windows 上安装带 Tkinter 的 Python 3.10 或更新版本，并在系统语言设置中安装简体中文 OCR。在程序目录打开 PowerShell 安装依赖。
+为家园行商准备一个独立于游戏安装目录的文件夹。从 [GitHub Releases](https://github.com/Ling-LA/azur-promilia-merchant/releases/latest) 下载 `azur-promilia-merchant-版本号.zip` 并解压到该文件夹，也可以将仓库克隆到这里。在 Windows 上安装带 Tkinter 的 Python 3.10 或更新版本，并在系统语言设置中安装简体中文 OCR。在工具目录打开 PowerShell 安装依赖。
 
 ```powershell
 python -m pip install -r requirements.txt
