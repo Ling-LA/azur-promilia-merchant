@@ -2463,6 +2463,8 @@ class Runner:
     def market(self, pending, execute, only=None, limit=None):
         if limit is not None and limit < 1:
             raise ValueError("出售组数必须为正整数")
+        if execute and only is None:
+            only = self.cfg.get("sale_only")
         sold = 0
         self.page("market")
         protected, uncertain = reserved_for_orders(

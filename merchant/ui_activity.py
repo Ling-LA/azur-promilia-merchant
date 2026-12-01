@@ -8,7 +8,7 @@ import re
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -59,7 +59,11 @@ def _locked(folder):
                     ctypes.byref(count),
                     None,
                 )
-                return not ok and ctypes.get_last_error() == 33
+                if not ok:
+                    error = ctypes.get_last_error()
+                    if error == 33:
+                        return True
+                    raise ctypes.WinError(error)
             else:
                 import fcntl
 
@@ -70,8 +74,6 @@ def _locked(folder):
             return False
     except FileNotFoundError:
         return None  # Jobs created before the lock existed.
-    except OSError as exc:
-        return getattr(exc, "winerror", None) == 33
 
 
 def _worker_folder(command, jobs):
@@ -143,13 +145,16 @@ def _legacy_workers(jobs):
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=True,
             )
-            for command in json.loads(result.stdout):
+            commands = json.loads(result.stdout)
+            if not isinstance(commands, list):
+                return None
+            for command in commands:
                 if isinstance(command, str) and (
                     folder := _worker_folder(command, jobs)
                 ):
                     found.add(folder)
         except (ValueError, OSError, subprocess.SubprocessError):
-            pass
+            return None
     _legacy_cache[jobs] = time.monotonic(), found
     return found
 
@@ -161,7 +166,8 @@ def job_is_active(folder):
     active = _locked(folder)
     if active is not None:
         return active
-    return folder in _legacy_workers(folder.parent)
+    workers = _legacy_workers(folder.parent)
+    return None if workers is None else folder in workers
 
 
 def find_active_job(jobs_dir):
@@ -170,10 +176,20 @@ def find_active_job(jobs_dir):
         folders = [args.parent for args in jobs.glob("*/args.json")]
     except OSError:
         return None
-    current = [folder for folder in folders if _locked(folder)]
-    if not current and folders:
-        legacy = _legacy_workers(jobs)
-        current = [folder for folder in folders if folder in legacy]
+    current, legacy_folders = [], []
+    for folder in folders:
+        try:
+            active = _locked(folder)
+        except OSError:
+            continue
+        if active:
+            current.append(folder)
+        elif active is None:
+            legacy_folders.append(folder)
+    if not current and legacy_folders:
+        workers = _legacy_workers(jobs)
+        if workers:
+            current = [folder for folder in legacy_folders if folder in workers]
     dated = []
     for folder in current:
         try:
@@ -206,7 +222,16 @@ def _category(text):
     ):
         return "warning"
     if (
-        text.startswith(("已核对", "批末图鉴核实", "任务完成", "已脱战"))
+        text.startswith(
+            (
+                "已核对",
+                "批末图鉴核实",
+                "任务完成",
+                "已脱战",
+                "左侧新增掉落",
+                "脚边采集后左侧新增掉落",
+            )
+        )
         or "点已采" in text
     ):
         return "success"
@@ -258,6 +283,9 @@ class LogTail:
         self.skip_line = False
 
     def read(self, *, final=False):
+        # Only this poll's successful read may tell the panel that final output
+        # has been drained. An earlier EOF predates the worker's last writes.
+        self.at_eof = False
         try:
             file = self.path.open("rb")
         except FileNotFoundError:
@@ -265,7 +293,6 @@ class LogTail:
             return []
         except OSError as exc:
             if getattr(exc, "winerror", None) in (32, 33):
-                self.at_eof = False
                 return []
             raise
         with file:
@@ -329,6 +356,9 @@ _FIELD_PHASES = {
 
 
 def _material(text):
+    drop = re.search(r"左侧新增掉落「([^」]+) ×\d+」", text)
+    if drop:
+        return drop[1]
     match = re.search(
         r"(?:批末图鉴核实|恢复采集时两次核对|配方还缺|已更换|改采别处的|原采集目标)\s+([^\s，。]+)",
         text,
@@ -336,7 +366,8 @@ def _material(text):
     if not match:
         match = re.match(
             r"([^\s，。]+)\s+(?:图鉴库存|第\s|[\d?]+ 米|正在核对|未定位|"
-            r"原追踪|追踪变化|原标|同名选项|已核实|仍能定位|下一点交互|已选中相邻同名选项)",
+            r"原追踪|追踪变化|原标|同名选项|已核实|仍能定位|下一点交互|已选中相邻同名选项|"
+            r"已收到目标掉落|当前点已证实受阻)",
             text,
         )
     if not match:
@@ -352,6 +383,37 @@ class ActivityState:
     progress: str = ""
     next_check: str = ""
     detail: str = ""
+    _report_lines: list = field(default_factory=list, init=False, repr=False)
+
+    def _gather_report(self, line):
+        # gather_points() prints one top-level object, with five scalar fields.
+        # Other reports can be much larger and may contain nested item records.
+        if line == "{":
+            self._report_lines = [line]
+        elif self._report_lines:
+            if line == "}":
+                lines, self._report_lines = self._report_lines, []
+                try:
+                    report = json.loads("\n".join([*lines, line]))
+                except ValueError:
+                    return None
+                keys = ("before", "after", "collected", "points")
+                if isinstance(report.get("item"), str) and all(
+                    type(report.get(key)) is int and report[key] >= 0 for key in keys
+                ):
+                    return (
+                        f"{report['item']} 已采 {report['points']} 点，"
+                        f"库存 {report['before']} → {report['after']}，净增 {report['collected']}。"
+                    )
+            elif (
+                len(self._report_lines) <= 5
+                and len(line) <= 256
+                and re.match(r'^  "(?:item|before|after|collected|points)":', line)
+            ):
+                self._report_lines.append(line)
+            else:
+                self._report_lines = []
+        return None
 
     @property
     def display_detail(self):
@@ -360,6 +422,11 @@ class ActivityState:
         return self.detail
 
     def feed(self, entry):
+        report = self._gather_report(entry.text)
+        if report:
+            self.phase, self.detail = "采集结果", report
+            self.progress = self.next_check = ""
+            return
         text = entry.text.strip()
         if not text:
             return
@@ -371,6 +438,10 @@ class ActivityState:
             return
         progress = ""
         if text.startswith("任务完成"):
+            if self.phase in {"采集结果", "市场出售", "提交订单", "刷新订单"}:
+                text = self.detail
+            elif self.detail.startswith("批末图鉴核实"):
+                text = self.detail
             phase = "已完成"
         elif text.startswith("任务停止"):
             phase = "已停止"
@@ -437,6 +508,7 @@ class ActivityState:
                 "追踪变化未能核实",
                 "未确认自动换点",
                 "本次作业未确认换点",
+                "左侧新增掉落",
             )
         ):
             phase = "核对采集结果"
@@ -444,9 +516,14 @@ class ActivityState:
             re.match(r"\S+ (?:\d+|\?) 米，水平 ", text)
             or "继续跟随世界标记" in text
             or "沿当前世界标记重新接近" in text
+            or "已收到目标掉落，继续在大世界" in text
         ):
             phase = "接近采集点"
-        elif text.startswith(("地图叠点", "已更换 ")) or "地图追踪栏" in text:
+        elif (
+            text.startswith(("地图叠点", "已更换 "))
+            or "地图追踪栏" in text
+            or "当前点已证实受阻" in text
+        ):
             phase = "选择采集点"
         elif text.startswith("已脱战"):
             phase = "恢复采集"

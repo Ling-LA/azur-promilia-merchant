@@ -96,6 +96,23 @@ class JobActivityTests(unittest.TestCase):
             self.assertFalse(job_is_active(unrelated))
             self.assertEqual(find_active_job(self.jobs), own)
 
+    def test_failed_legacy_probe_cannot_end_an_attached_job(self):
+        own = self.job("watch")
+        with patch(
+            "merchant.ui_activity._legacy_workers", side_effect=[None, {own}, set()]
+        ):
+            self.assertIsNone(job_is_active(own))
+            self.assertIs(job_is_active(own), True)
+            self.assertIs(job_is_active(own), False)
+
+    def test_finished_modern_workers_never_trigger_a_legacy_process_scan(self):
+        own = self.job("finished")
+        with worker_presence(own):
+            pass
+        with patch("merchant.ui_activity._legacy_workers") as scan:
+            self.assertIsNone(find_active_job(self.jobs))
+            scan.assert_not_called()
+
 
 class ActivityLogTests(unittest.TestCase):
     def setUp(self):
@@ -118,6 +135,20 @@ class ActivityLogTests(unittest.TestCase):
         self.assertEqual([e.text for e in entries], ["在工坊制作", "任务完成"])
         self.assertEqual(entries[-1].tag, "success")
         self.assertEqual(tail.read(final=True), [])
+        self.assertTrue(tail.at_eof)
+
+    def test_transient_final_read_error_does_not_reuse_the_previous_eof(self):
+        tail = LogTail(self.path)
+        self.path.write_text("工作中\n", encoding="utf-8")
+        self.assertEqual([line.text for line in tail.read()], ["工作中"])
+        self.assertTrue(tail.at_eof)
+        with self.path.open("a", encoding="utf-8") as log:
+            log.write("任务完成")
+        with patch.object(Path, "open", side_effect=PermissionError("temporary")):
+            with self.assertRaises(PermissionError):
+                tail.read(final=True)
+        self.assertFalse(tail.at_eof)
+        self.assertEqual([line.text for line in tail.read(final=True)], ["任务完成"])
         self.assertTrue(tail.at_eof)
 
     def test_truncate_and_replacement_discard_partial_old_text(self):
@@ -244,3 +275,56 @@ class ActivityLogTests(unittest.TestCase):
         moved = "月麻 原标仍在，排除刚尝试的选项，继续核对当前目标。"
         state.feed(LogEntry.parse(moved, "17:00:00"))
         self.assertEqual(state.display_detail, moved)
+
+    def test_live_loot_and_completed_gather_keep_the_reported_points_and_total(self):
+        state = ActivityState()
+        for line in (
+            "硬木 图鉴库存 151，目标 170，本批最多采 2 点。",
+            "硬木 正在核对资源作业进度。",
+            "左侧新增掉落「硬木 ×7」，已确认本次采集。",
+        ):
+            state.feed(LogEntry.parse(line, "17:00:00"))
+        self.assertEqual(state.phase, "核对采集结果")
+        self.assertIn("硬木 ×7", state.display_detail)
+        self.assertIn("目标 170", state.display_detail)
+        follow = "硬木 已收到目标掉落，继续在大世界寻找附近的采集点。"
+        state.feed(LogEntry.parse(follow, "17:00:00"))
+        self.assertEqual(state.phase, "接近采集点")
+        self.assertTrue(state.display_detail.startswith(follow))
+        # Actual final output of loot-chain-ee68e880, including the report emitted by show().
+        lines = [
+            "批末图鉴核实 硬木 库存 151 → 170，净增 19。",
+            "{",
+            '  "item": "硬木",',
+            '  "before": 151,',
+            '  "after": 170,',
+            '  "collected": 19,',
+            '  "points": 2',
+            "}",
+            "任务完成",
+        ]
+        for line in lines:
+            state.feed(LogEntry.parse(line, "17:00:00"))
+        self.assertEqual(state.phase, "已完成")
+        self.assertEqual(
+            state.display_detail, "硬木 已采 2 点，库存 151 → 170，净增 19。"
+        )
+
+    def test_interrupted_or_nested_report_cannot_claim_a_completed_gather(self):
+        for body in (
+            ('  "collected": 19,', '  "points": true'),
+            ('  "collected": 19,', "任务停止 · F8", '  "points": 2'),
+            ('  "collected": 19,', '  "points": 2', "  }"),
+        ):
+            state = ActivityState()
+            for line in (
+                "{",
+                '  "item": "硬木",',
+                '  "before": 151,',
+                '  "after": 170,',
+                *body,
+                "}",
+                "任务完成",
+            ):
+                state.feed(LogEntry.parse(line, "17:00:00"))
+            self.assertNotIn("已采", state.display_detail)

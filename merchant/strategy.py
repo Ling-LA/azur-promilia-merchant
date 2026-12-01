@@ -44,14 +44,15 @@ def policy(cfg=None):
     cfg.pop("food_target_percent", None)
     cfg.setdefault("food_batch", 8)
     cfg["food_target_satiety"] = food_target(cfg)
-    cfg.setdefault("daily_dispatch", True)
-    cfg.setdefault("daily_labor_dispatch", cfg["daily_dispatch"])
-    cfg.setdefault("daily_ranch_dispatch", cfg["daily_dispatch"])
-    cfg.setdefault("daily_orders", True)
-    cfg.setdefault("auto_craft", True)
-    for key in ("daily_orders", "auto_craft", "daily_labor_dispatch", "daily_ranch_dispatch"):
-        if type(cfg[key]) is not bool:
+    for key in (
+        "daily_orders", "auto_refresh", "auto_craft", "auto_field_supply", "daily_sell",
+        "daily_building", "daily_ranch", "daily_food", "daily_dispatch",
+        "daily_labor_dispatch", "daily_ranch_dispatch", "gather_flight",
+        "ui_minimize_on_start",
+    ):
+        if type(cfg.setdefault(key, True)) is not bool:
             raise ValueError(f"策略开关必须为布尔值：{key}")
+    cfg["daily_labor_dispatch"], cfg["daily_ranch_dispatch"] = dispatch_sites(cfg)
     if type(cfg["food_batch"]) is not int or not 1 <= cfg["food_batch"] <= 100:
         raise ValueError("手动制作份数应在 1 到 100 之间")
     if not str(cfg.get("food_recipe", "惊奇爆谷")).strip():

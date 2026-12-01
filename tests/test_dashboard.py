@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 import merchant_ui
-from merchant.ui_dashboard import PAGES
+from merchant.ui_dashboard import OPTIONS, PAGES, PAGE_OPTIONS
+from merchant.ui_widgets import Switch
 
 
 class DashboardTests(unittest.TestCase):
@@ -61,6 +62,55 @@ class DashboardTests(unittest.TestCase):
         self.assertTrue(stored["daily_dispatch"])
         self.assertFalse(stored["daily_labor_dispatch"])
         self.assertTrue(stored["daily_ranch_dispatch"])
+
+    def test_workspaces_share_all_daily_switches_and_start_persists_them(self):
+        def controls(parent):
+            for child in parent.winfo_children():
+                if isinstance(child, Switch):
+                    yield child
+                else:
+                    yield from controls(child)
+
+        self.surface.place_configure(width=900, height=625)
+        seen = set()
+        for page, options in PAGE_OPTIONS.items():
+            self.panel.nav_buttons[page].invoke()
+            self.layout()
+            switches = list(controls(self.panel.body))
+            for key, _ in options:
+                switch = next(
+                    s for s in switches if s.variable is self.panel.switches[key]
+                )
+                self.assert_inside(switch)
+                self.assertEqual(
+                    switch.title.winfo_width(), switch.title.winfo_reqwidth()
+                )
+                if key not in seen:
+                    switch.variable.set(True)
+                    switch.toggle()
+                    seen.add(key)
+                self.assertFalse(switch.variable.get())
+        self.assertEqual(seen, set(OPTIONS))
+        self.panel.nav_buttons["overview"].invoke()
+        overview = list(controls(self.panel.body))
+        for key in seen:
+            switch = next(s for s in overview if s.variable is self.panel.switches[key])
+            self.assertFalse(switch.variable.get())
+        self.panel.once.invoke()
+        self.assertTrue(self.panel.busy)
+        stored = json.loads(merchant_ui.SETTINGS.read_text(encoding="utf-8"))
+        self.assertTrue(all(stored[key] is False for key in seen))
+        self.assertFalse(stored["daily_dispatch"])
+
+    def test_policy_preserves_disabled_legacy_dispatch_and_rejects_text_switch(self):
+        cfg = dict(
+            merchant_ui.policy(), daily_dispatch=False, daily_labor_dispatch=True
+        )
+        loaded = merchant_ui.policy(cfg)
+        self.assertFalse(loaded["daily_labor_dispatch"])
+        self.assertFalse(loaded["daily_ranch_dispatch"])
+        with self.assertRaisesRegex(ValueError, "daily_sell"):
+            merchant_ui.policy(dict(loaded, daily_sell="false"))
 
     def test_real_readonly_worker_reports_completion_to_the_hidden_dashboard(self):
         # Only redirect storage for this child. Its real CLI, ledger, worker
@@ -254,6 +304,7 @@ class DashboardTests(unittest.TestCase):
         self.panel.poll()
         self.layout()
         self.assertGreater(self.panel.log.yview()[1], 0.99)
+
         self.panel.follow.set(False)
         self.panel.log.yview_moveto(0.18)
         top = self.panel.log.index("@0,0")
@@ -278,3 +329,43 @@ class DashboardTests(unittest.TestCase):
         self.panel.poll()
         self.layout()
         self.assertGreater(self.panel.log.yview()[1], 0.99)
+
+    def test_alert_filter_and_expanded_log_keep_tracking_the_task(self):
+        self.panel.once.invoke()
+        path = self.panel.folder / "log.txt"
+        path.write_text("[11:00:00] 已核对库存\n", encoding="utf-8")
+        self.panel.poll()
+        self.panel.alerts_only.set(True)
+        self.panel.apply_log_filter()
+        self.assertEqual(self.panel.empty_log.cget("text"), "当前任务暂无提醒或错误。")
+        self.assertFalse(any(self.panel.log.count("1.0", "2.0", "displaychars") or ()))
+        self.panel.expand_log.invoke()
+        self.layout()
+        self.assertFalse(self.panel.body.winfo_manager())
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("[11:00:02] 遇敌，暂停采集\n")
+        self.panel.poll()
+        self.assertFalse(self.panel.empty_log.winfo_manager())
+        self.assertTrue(self.panel.log.tag_nextrange("attention", "1.0"))
+        self.assertTrue(self.panel.busy)
+        self.assertEqual(self.panel.badge.get(), "运行中")
+        self.panel.nav_buttons["field"].invoke()
+        self.assertTrue(self.panel.body.winfo_manager())
+        self.panel.alerts_only.set(False)
+        self.panel.apply_log_filter()
+        self.assertGreater(self.panel.log.count("1.0", "2.0", "displaychars")[0], 0)
+
+    def test_long_task_detail_rewraps_after_resizing_a_running_job(self):
+        self.panel.once.invoke()
+        self.panel.task_detail.set("原地复核同名采集行与当前目标库存。" * 6)
+        self.panel.progress_line.grid()
+        self.layout()
+        line = self.panel.progress_line
+        wide = line.winfo_pixels(line.cget("wraplength"))
+        self.surface.place_configure(width=900, height=625)
+        self.layout()
+        narrow = line.winfo_pixels(line.cget("wraplength"))
+        self.assertLess(narrow, wide)
+        self.assertLessEqual(narrow, line.winfo_width())
+        self.assert_inside(self.panel.stop)
+        self.assert_inside(self.panel.log)

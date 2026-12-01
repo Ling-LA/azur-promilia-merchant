@@ -30,8 +30,6 @@ SETTINGS = ROOT / "policy.json"
 
 
 def worker(folder):
-    from merchant_tool import main
-
     os.environ["MERCHANT_STOP_FILE"] = str(folder / "stop")
     with (
         worker_presence(folder),
@@ -40,6 +38,8 @@ def worker(folder):
         contextlib.redirect_stderr(log),
     ):
         try:
+            from merchant_tool import main
+
             args = json.loads((folder / "args.json").read_text(encoding="utf-8"))
             main(args)
             print("任务完成")
@@ -192,6 +192,7 @@ class Panel(Dashboard):
             except OSError:
                 pass
         self.started = time.monotonic() - elapsed
+        self.show_elapsed(int(elapsed))
         self.stopping = self.external_done = False
         name = COMMANDS.get(args[0], args[0])
         if args[0] in {"gather", "approach"} and len(args) > 1:
@@ -205,7 +206,7 @@ class Panel(Dashboard):
         self.log.configure(state="normal")
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
-        self.empty_log.place(x=14, y=10)
+        self.refresh_log_placeholder()
         self.log_file.configure(
             state="normal" if (folder / "log.txt").is_file() else "disabled"
         )
@@ -223,7 +224,6 @@ class Panel(Dashboard):
     def poll_log(self, *, final=False):
         entries = self.tail.read(final=final)
         if entries:
-            self.empty_log.place_forget()
             self.log_file.configure(state="normal")
             was_at_end = self.log.yview()[1] >= 0.9999
             self.log.configure(state="normal")
@@ -235,12 +235,21 @@ class Panel(Dashboard):
                     if self.loading_history and entry.observed
                     else entry.time
                 )
-                segments.extend((stamp + "   ", "time", entry.text + "\n", entry.tag))
+                group = "attention" if entry.tag in {"warning", "error"} else "routine"
+                segments.extend(
+                    (
+                        stamp + "   ",
+                        ("time", group),
+                        entry.text + "\n",
+                        (entry.tag, group),
+                    )
+                )
             self.log.insert("end", *segments)
             lines = int(self.log.index("end-1c").split(".")[0])
             if lines > 2200:
                 self.log.delete("1.0", f"{lines - 2000 + 1}.0")
             self.log.configure(state="disabled")
+            self.refresh_log_placeholder()
             if was_at_end:
                 self.follow_latest()
             self.stage.set(self.activity.phase)
@@ -257,10 +266,10 @@ class Panel(Dashboard):
                 self.task_detail.set(
                     detail if len(detail) <= 110 else detail[:109] + "…"
                 )
-                self.progress_line.configure(
-                    wraplength=max(265, self.body.winfo_width() - 40)
-                )
                 self.progress_line.grid()
+            else:
+                self.task_detail.set("")
+                self.progress_line.grid_remove()
         if self.tail.at_eof:
             self.loading_history = False
 
@@ -326,6 +335,13 @@ class Panel(Dashboard):
             except (OSError, ValueError):
                 pass
 
+    def show_elapsed(self, seconds):
+        if self.last_elapsed != seconds:
+            self.last_elapsed = seconds
+            self.elapsed.set(
+                f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+            )
+
     def poll(self):
         self.sync_workers()
         if self.busy:
@@ -336,11 +352,7 @@ class Panel(Dashboard):
             except OSError as err:
                 self.stage.set(f"暂时无法读取日志 · {err.strerror or err}")
             elapsed = max(0, int(time.monotonic() - self.started))
-            if self.last_elapsed != elapsed:
-                self.last_elapsed = elapsed
-                self.elapsed.set(
-                    f"{elapsed // 3600:02d}:{elapsed // 60 % 60:02d}:{elapsed % 60:02d}"
-                )
+            self.show_elapsed(elapsed)
             if done and self.tail.at_eof:
                 stopped = (
                     self.stopping

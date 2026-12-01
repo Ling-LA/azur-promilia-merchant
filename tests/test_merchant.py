@@ -610,6 +610,28 @@ class MerchantTests(unittest.TestCase):
         self.assertEqual(self.db.count("sell"), 1)
         self.assertIsNone(self.db.pending())
 
+    def test_saved_sale_filter_limits_automatic_sales_but_records_all_quotes(self):
+        runner = Runner(Mock(), Mock(), self.db, dict(self.cfg, sale_only="乙"))
+        # Both qualify for sale. The full weekly quota leaves candidates observable
+        # without issuing a sale input.
+        products = [
+            dict(name=name, qty=60, price=20, rise=35, x=x, y=420)
+            for name, x in (("甲", 1000), ("乙", 1300))
+        ]
+        state = dict(scene="market", week=(100, 100), products=products)
+        runner.page = Mock()
+        runner.pages = Mock(side_effect=lambda: iter([state]))
+        for execute, explicit, expected in (
+            (True, None, {"乙"}),
+            (True, "甲", {"甲"}),
+            (False, None, {"甲", "乙"}),
+        ):
+            with self.subTest(execute=execute, only=explicit):
+                result = runner.market(False, execute, only=explicit)
+                self.assertEqual(result["quotes"], 2)
+                self.assertEqual({p["name"] for p in result["candidates"]}, expected)
+        runner.g.click.assert_not_called()
+
     def test_consecutive_sales_reuse_offers_and_verify_each_receipt(self):
         runner = Runner(Mock(), Mock(), self.db, self.cfg, log=Mock())
         stacks = [
