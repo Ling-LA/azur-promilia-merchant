@@ -126,6 +126,56 @@ class UpdaterTests(unittest.TestCase):
             [b"my options", b"player log", b"my route", b"my trained pixels"],
         )
 
+    def test_manually_extracted_release_updates_untouched_presets_only(self):
+        original = {
+            "profiles/items/stock.png": b"older stock",
+            "profiles/items/trained.png": b"older original",
+            "profiles/items/removed.png": b"older removed",
+        }
+        old_release, old_assets = self.release("1.0.0", extra=original)
+        with ZipFile(io.BytesIO(old_assets[old_release.asset_url("zip")])) as archive:
+            archive.extractall(self.root)
+        trained = self.write("profiles/items/trained.png", b"local training")
+        removed = self.root / "profiles/items/removed.png"
+        removed.unlink()
+        for version in ("1.1.0", "1.2.0"):
+            incoming = {path: (version + " pixels").encode() for path in original}
+            incoming["profiles/items/new.png"] = b"new preset"
+            release, assets = self.release(version, extra=incoming)
+            assets[old_release.asset_url("json")] = old_assets[
+                old_release.asset_url("json")
+            ]
+            with patch.object(
+                u, "_open", side_effect=lambda url: io.BytesIO(assets[url])
+            ):
+                u.apply_update(self.root, u.prepare_update(self.root, release))
+            self.assertEqual(
+                (self.root / "profiles/items/stock.png").read_bytes(),
+                incoming["profiles/items/stock.png"],
+            )
+            self.assertEqual(
+                (self.root / "profiles/items/new.png").read_bytes(), b"new preset"
+            )
+            self.assertEqual(trained.read_bytes(), b"local training")
+            self.assertFalse(removed.exists())
+
+    def test_missing_historical_manifest_retains_user_template_and_allows_upgrade(self):
+        self.write("VERSION", b"1.0.0")
+        path = self.write("profiles/items/shared.png", b"current image")
+        release, assets = self.release(
+            "1.1.0", extra={"profiles/items/shared.png": b"new preset"}
+        )
+
+        def get(url):
+            if url not in assets:
+                raise HTTPError(url, 404, "no previous manifest", {}, io.BytesIO())
+            return io.BytesIO(assets[url])
+
+        with patch.object(u, "_open", side_effect=get):
+            u.apply_update(self.root, u.prepare_update(self.root, release))
+        self.assertEqual(u.current_version(self.root), "1.1.0")
+        self.assertEqual(path.read_bytes(), b"current image")
+
     def test_old_or_unpublished_releases_do_not_trigger_install(self):
         self.write("VERSION", b"1.1.0\n")
         release, bodies = self.release("1.1.0")
@@ -306,7 +356,7 @@ class UpdaterTests(unittest.TestCase):
 
                     def get(url):
                         if url == u._API:
-                            raise HTTPError(url, status, "rate limit", {}, None)
+                            raise HTTPError(url, status, "rate limit", {}, io.BytesIO())
                         if url == u.RELEASES + "/latest":
                             page = io.BytesIO()
                             page.geturl = lambda: dest

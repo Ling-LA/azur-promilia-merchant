@@ -161,6 +161,19 @@ class VerifiedGatherPointCount(unittest.TestCase):
             field.prompt_key_offset = Mock(return_value=offset)
             self.assertEqual(field.can_follow_world_marker(object(), origin), expected)
 
+    def test_temporarily_hidden_two_metre_badge_with_tree_camera_drift_is_not_a_new_point(self):
+        self.mock_field_hud()
+        field = self.field
+        # The two positions were observed around a single Xinye chop in nearby-wood-91d9dc73.
+        field.approach.return_value["pick_marker"] = Marker(1233, 809, 2)
+        field.next_field_marker = Mock(return_value=PickupFeedback.CLEARED)
+        field.stationary_marker = Mock(return_value=Marker(1296, 833, 2))
+        field.can_follow_world_marker = Mock(return_value=False)
+        result = field.run("硬木", pick=True, points=2, verify_points=True)
+        self.assertEqual((result["points"], result["collected"]), (0, 1))
+        field.db.record_gather_point.assert_not_called()
+        self.assertEqual(field.g.hold.call_count, 1)
+
     def test_delayed_next_world_badge_after_clear_keeps_the_batch_open(self):
         self.mock_field_hud()
         field = self.field

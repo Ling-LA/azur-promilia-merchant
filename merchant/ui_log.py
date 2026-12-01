@@ -288,7 +288,7 @@ class LogPresenter:
         )
         state = "执行中"
         if text.startswith("任务停止"):
-            state = "停止" if "F8" in text or "用户" in text else "失败"
+            state = "停止" if self.activity.phase == "已停止" else "失败"
         elif entry.tag == "error":
             state = "失败"
         elif entry.tag == "warning":

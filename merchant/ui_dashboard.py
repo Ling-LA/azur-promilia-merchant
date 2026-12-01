@@ -410,6 +410,7 @@ class Dashboard:
             "等待中": ("#685430", "#FFE5A8"),
             "正在停止": ("#784535", "#FFE3CE"),
             "已停止": ("#73414E", "#FFE1E8"),
+            "已失败": ("#812F40", "#FFE1E8"),
             "已完成": ("#285E52", "#D7FFEB"),
         }
         bg, fg = colors.get(self.badge.get(), (RAIL_ACTIVE, "#E1EEF8"))

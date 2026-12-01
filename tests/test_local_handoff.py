@@ -2,16 +2,16 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, call, patch
 
-from PIL import Image
+from PIL import Image, ImageChops
 
-from merchant.field import Field, GatheringRoute, Marker, Sprite
+from merchant.field import Field, GatheringRoute, Marker, PickupFeedback, Sprite
 from merchant.interaction_caption import caption_signature
 from merchant.interaction_siblings import layout, local_sibling_after_handoff
 from merchant.navigation import Navigation
 from merchant.ocr import OCR
 from merchant.pickup_drops import DropObserver
 from merchant.vision import Reader
-from merchant.window import StopRequested
+from merchant.window import StopRequested, normalize_frame
 
 
 class LocalHandoffTests(unittest.TestCase):
@@ -99,6 +99,81 @@ class LocalHandoffTests(unittest.TestCase):
         result = self.f.gather_points("硬木", 1)
         self.assertEqual((result["points"], result["after"]), (1, 10))
         self.assertEqual(self.game.hold.call_count, 1)
+
+    def add_static_terrain(self):
+        with Image.open(Path(__file__).parent / "fixtures/near-field-0615.jpg") as photo:
+            terrain = normalize_frame(photo.convert("RGB"))
+        def world(crops):
+            frame = terrain.copy()
+            for box in ((56, 68, 283, 296), (1418, 716, 1741, 873), (1131, 617, 1263, 735)):
+                frame.paste(crops.crop(box), box[:2])
+            return frame
+
+        self.two, self.one, self.after_local = map(world, (self.two, self.one, self.empty))
+        self.screen = self.two
+
+    def test_confirmed_nearby_handoff_keeps_the_remaining_local_row_before_walking(self):
+        # Only the new target's six-metre coordinates are supplied by this scenario.
+        self.add_static_terrain()
+        self.far = Marker(1050, 800, 6)
+        self.f.next_field_marker = Field.next_field_marker.__get__(self.f)
+        approach = self.f.approach_node
+
+        def approach_once(*args):
+            self.assertEqual(self.game.hold.call_count, 0, "应先采脚边剩余的一行")
+            return approach(*args)
+
+        self.f.approach_node = Mock(side_effect=approach_once)
+        result = self.f.gather_points("硬木", 2)
+        self.assertEqual((result["points"], result["collected"]), (2, 2))
+        self.assertEqual(self.f.db.record_gather_point.call_args_list, [call(501, 1), call(501, 2)])
+        self.f.approach_node.assert_called_once()
+        self.f.tracking.assert_called_once()
+        self.f.select.assert_called_once()
+
+    def test_cleared_portrait_keeps_verified_local_row_on_stationary_terrain(self):
+        self.add_static_terrain()
+        self.far = None
+        self.f.next_field_marker = Field.next_field_marker.__get__(self.f)
+        self.f.approach_node = Mock(wraps=self.f.approach_node)
+        result = self.f.gather_points("硬木", 2)
+        self.assertEqual((result["points"], result["collected"]), (2, 2))
+        self.f.approach_node.assert_called_once()
+        self.f.tracking.assert_called_once()
+        self.f.select.assert_called_once()
+        self.assertEqual(self.game.hold.call_count, 2)
+
+    def test_cleared_marker_alone_cannot_identify_a_neighbour_after_scene_motion(self):
+        self.add_static_terrain()
+        self.screen = ImageChops.offset(self.one, 24, 12)
+        for box in ((56, 68, 283, 296), (1418, 716, 1741, 873)):
+            self.screen.paste(self.one.crop(box), box[:2])
+        self.far = None
+        self.assertIsNone(local_sibling_after_handoff(
+            self.f, "硬木", self.sprite, self.reached, self.two, PickupFeedback.CLEARED
+        ))
+        self.game.hold.assert_not_called()
+
+    def test_jitter_around_the_original_near_pin_cannot_be_used_as_a_handoff(self):
+        self.screen = self.one
+        for following in (Marker(1193, 671, 6), Marker(1261, 661, 4), Marker(1291, 661, None)):
+            self.far = following
+            self.assertIsNone(
+                local_sibling_after_handoff(
+                    self.f, "硬木", self.sprite, self.reached, self.two, following
+                )
+            )
+        self.game.hold.assert_not_called()
+
+    def test_separately_located_new_portrait_can_keep_the_local_row_without_a_range(self):
+        self.far = Marker(1010, 810, None)
+        self.f.next_field_marker.return_value = self.far
+        self.f.approach_node = Mock(wraps=self.f.approach_node)
+        result = self.f.gather_points("硬木", 2)
+        self.assertEqual((result["points"], result["collected"]), (2, 2))
+        self.f.approach_node.assert_called_once()
+        self.f.tracking.assert_called_once()
+        self.f.select.assert_called_once()
 
     def test_only_approaches_remote_node_after_ledger_contains_both_local_points(self):
         original = self.f.approach_node

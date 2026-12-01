@@ -5,8 +5,16 @@ import math
 from .vision import ROOT
 
 
-def saved_settings():
-    return json.loads((ROOT / "policy.json").read_text(encoding="utf-8-sig"))
+def saved_settings(path=None):
+    path = ROOT / "policy.json" if path is None else path
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    settings = json.loads(text) if text.strip() else {}
+    if not isinstance(settings, dict):
+        raise ValueError("策略配置应为对象")
+    return settings
 
 
 def dispatch_sites(cfg, *, legacy_default=True):
@@ -29,17 +37,20 @@ def food_target(cfg=None):
 def policy(cfg=None):
     if cfg is None:
         cfg = saved_settings()
-    for key, minval, maxval in [
-        ("high_order_reward", 1, 10**9),
-        ("daily_refresh_limit", 0, 1000),
-        ("history_days", 1, 365),
-        ("minimum_rise_percent", 0, 10000),
-        ("minimum_stack_income", 0, 10**9),
-        ("maximum_actions_per_run", 1, 1000),
-        ("day_starts_at_hour", 0, 23),
-        ("production_wait_seconds", 0, 86400),
+    if not isinstance(cfg, dict):
+        raise ValueError("策略配置应为对象")
+    for key, default, minval, maxval in [
+        ("high_order_reward", 100000, 1, 10**9),
+        ("daily_refresh_limit", 6, 0, 1000),
+        ("history_days", 14, 1, 365),
+        ("minimum_rise_percent", 30, 0, 10000),
+        ("minimum_stack_income", 500, 0, 10**9),
+        ("maximum_actions_per_run", 100, 1, 1000),
+        ("day_starts_at_hour", 4, 0, 23),
+        ("production_wait_seconds", 15, 0, 86400),
     ]:
-        if type(cfg.get(key)) is not int or not minval <= cfg[key] <= maxval:
+        value = cfg.setdefault(key, default)
+        if type(value) is not int or not minval <= value <= maxval:
             raise ValueError(f"策略参数无效：{key}")
     cfg.pop("food_target_percent", None)
     cfg.setdefault("food_batch", 8)
@@ -61,8 +72,8 @@ def policy(cfg=None):
         raise ValueError("食谱应为用逗号分隔的名称")
     if not cfg["food_auto_select"] and not food.strip(" ,，"):
         raise ValueError("请勾选食谱或开启自动选食谱")
-    if not isinstance(cfg["sell_while_orders_pending"], list) or not isinstance(
-        cfg["keep_stock"], dict
+    if not isinstance(cfg.setdefault("sell_while_orders_pending", []), list) or not isinstance(
+        cfg.setdefault("keep_stock", {}), dict
     ):
         raise ValueError("保留库存或待交单可售清单格式有误")
     if any(type(n) is not int or n < 0 for n in cfg["keep_stock"].values()):

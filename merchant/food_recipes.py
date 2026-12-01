@@ -7,6 +7,22 @@ def recipe_name(name):
     return unicodedata.normalize("NFKC", name or "").strip().removeprefix("普通")
 
 
+# These readings come from the small catalogue captions. The detail pane must
+# still independently identify the full requested recipe before cooking.
+_CARD_READINGS = {
+    "友爰团子": "友爱团子",
+    "璐璐卡营养镒": "璐璐卡营养餐",
+    "璐璐卡爰心膳(改)": "璐璐卡爱心药膳(改)",
+    "璐璐卡爰心药膳(改)": "璐璐卡爱心药膳(改)",
+    "大块头炭烤": "大块头炭烤肉",
+}
+
+
+def recipe_card_name(caption):
+    caption = recipe_name(caption)
+    return _CARD_READINGS.get(caption, caption)
+
+
 KNOWN_FOOD_RECIPES = (
     "玉米煎饼",
     "惊奇爆谷",

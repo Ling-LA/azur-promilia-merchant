@@ -1,10 +1,14 @@
 import json
+import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import tkinter as tk
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 import merchant_ui
 from merchant.food_recipes import KNOWN_FOOD_RECIPES, configured_recipes
@@ -18,6 +22,92 @@ from merchant_ui import task_arguments
 
 
 class ChoiceSources(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows 原生桌面回放")
+    def test_click_and_keyboard_open_choose_accept_and_cancel(self):
+        # A mapped window is required for Tk key events. Use another desktop
+        # in a child process so neither the mouse nor focus affects the user.
+        if "MERCHANT_PRIVATE_CHOICE_TEST" not in os.environ:
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "unittest",
+                    f"tests.test_ui_choices.{type(self).__name__}.{self._testMethodName}",
+                ],
+                env={**os.environ, "MERCHANT_PRIVATE_CHOICE_TEST": "1"},
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+            return
+        import ctypes as ct
+
+        user = ct.WinDLL("user32", use_last_error=True)
+        user.CreateDesktopW.argtypes = (
+            ct.c_wchar_p,
+            ct.c_void_p,
+            ct.c_void_p,
+            ct.c_uint32,
+            ct.c_uint32,
+            ct.c_void_p,
+        )
+        user.CreateDesktopW.restype = ct.c_void_p
+        user.SetThreadDesktop.argtypes = (ct.c_void_p,)
+        desktop = user.CreateDesktopW(
+            "choice-" + uuid4().hex, None, None, 0, 0x10000000, None
+        )
+        if not desktop or not user.SetThreadDesktop(desktop):
+            raise ct.WinError(ct.get_last_error())
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        target = tk.StringVar(root, "旧材料")
+        field = ChoiceField(root, target, "目标材料", lambda: ("月麻", "红果"))
+        field.pack()
+        root.update()
+        field.preview.focus_force()
+        root.update()
+
+        def click(widget):
+            widget.event_generate("<Enter>", x=8, y=8)
+            widget.event_generate("<ButtonPress-1>", x=8, y=8)
+            widget.event_generate("<ButtonRelease-1>", x=8, y=8)
+            root.update()
+
+        click(field.preview)
+        dialog = field.dialog
+        current = dialog.options["旧材料"][1]
+        self.assertIs(root.focus_get(), current)
+        current.event_generate("<KeyPress-Down>")
+        root.update()
+        flax = dialog.options["月麻"][1]
+        self.assertIs(root.focus_get(), flax)
+        flax.event_generate("<KeyPress-space>")
+        root.update()
+        flax.event_generate("<KeyPress-Return>")
+        root.update()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertEqual(split_names(target.get()), ["旧材料", "月麻"])
+        field.preview.focus_force()
+        root.update()
+        field.preview.event_generate("<KeyPress-Return>")
+        root.update()
+        dialog = field.dialog
+        click(dialog.options["红果"][1])
+        click(dialog.apply)
+        self.assertEqual(split_names(target.get()), ["旧材料", "月麻", "红果"])
+        click(field.preview)
+        dialog = field.dialog
+        click(dialog.clear)
+        dialog.focus_force()
+        root.update()
+        dialog.event_generate("<Escape>")
+        root.update()
+        self.assertFalse(dialog.winfo_exists())
+        self.assertEqual(split_names(target.get()), ["旧材料", "月麻", "红果"])
+
     def test_local_history_only_adds_verified_field_targets_without_creating_a_database(
         self,
     ):

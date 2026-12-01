@@ -444,7 +444,7 @@ class ActivityState:
                 text = self.detail
             phase = "已完成"
         elif text.startswith("任务停止"):
-            phase = "已停止"
+            phase = "已停止" if entry.tag == "warning" else "已失败"
         elif text.startswith("驻留任务等待游戏回到前台"):
             phase = "等待游戏前台"
         elif text.startswith('"paused":'):

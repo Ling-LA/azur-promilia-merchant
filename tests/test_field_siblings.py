@@ -97,6 +97,40 @@ class AdjacentTrees(unittest.TestCase):
         ]
         self.assertEqual(observations, [[0, 1]])
 
+    def test_middle_of_three_rows_can_harvest_both_survivors_before_settlement(self):
+        # Reuse the photographed selected and unselected Xinye captions in three slots.
+        three = self.two.copy()
+        three.paste(self.rotated.crop((1390, 652, 1840, 728)), (1390, 652))
+        self.assertEqual(layout(self.field, three, self.row), (1, 1))
+        for remaining in (self.rotated, self.two):
+            with self.subTest(surviving_layout=layout(self.field, remaining, self.row)):
+                self.screen = three
+                states = iter((remaining, self.single, self.single))
+                self.field.db.reset_mock()
+                self.field.db.begin.side_effect = [263]
+                self.field.select.reset_mock()
+                self.field.tracking.reset_mock()
+                self.game.hold.reset_mock()
+                self.field.next_field_marker.side_effect = [
+                    *([PickupFeedback.SAME] * 4), Marker(1410, 843, 68)
+                ]
+
+                def fell(key, secs):
+                    self.assertEqual((key, secs), ("F", 0.1))
+                    self.field.select.assert_not_called()
+                    self.assertEqual(self.field.db.record_gather_point.call_count, 0)
+                    self.stock += 1
+                    self.screen = next(states)
+
+                self.game.hold.side_effect = fell
+                result = self.field.gather_points("硬木", 1)
+                self.assertEqual((result["points"], result["collected"]), (1, 3))
+                self.assertEqual(self.game.hold.call_count, 3)
+                self.field.select.assert_called_once()
+                self.field.tracking.assert_called_once()
+                self.field.db.record_gather_point.assert_called_once_with(263, 1)
+                self.game.wheel.assert_not_called()
+
     def test_two_identical_rows_require_a_new_selected_rank_after_scroll(self):
         self.after_first = self.two
 

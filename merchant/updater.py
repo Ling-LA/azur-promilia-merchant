@@ -358,6 +358,35 @@ def _unpack(bundle, payload, files, progress):
             _notify(progress, "校验文件", i, len(files))
 
 
+def _initial_presets(root, files):
+    # A manually extracted release has no installer history. Its public manifest
+    # identifies original templates without registering a user's training images.
+    version = current_version(root)
+    if version == "0.0.0":
+        return None
+    installed = _json(_path(root, f"{_INTERNAL}/installed.json"), {}).get("files", {})
+    needed = []
+    for name, expected in files.items():
+        if name.startswith("profiles/items/") and name not in installed:
+            preset = _path(root, name)
+            if not preset.is_file() or _digest(preset) != expected:
+                needed.append(name)
+    if not needed:
+        return None
+    try:
+        metadata = _download_json(Release(version).asset_url("json"), 1024**2)
+        previous = _manifest(metadata, version)
+    except HTTPError as exc:
+        exc.close()
+        return None
+    except (OSError, ValueError, UpdateError):
+        return None
+    return dict(
+        version=version,
+        files={name: previous[name] for name in needed if name in previous},
+    )
+
+
 def prepare_update(root, release, progress=None):
     root = Path(root).resolve()
     _version(release.version)
@@ -392,6 +421,9 @@ def prepare_update(root, release, progress=None):
         if current_version(stage / "files") != release.version:
             raise UpdateError("包内版本与发布清单不一致")
         _atomic_json(stage / "manifest.json", manifest)
+        baseline = _initial_presets(root, files)
+        if baseline:
+            _atomic_json(stage / "previous-presets.json", baseline)
         bundle.unlink()
         return stage
     except BaseException:
@@ -520,7 +552,7 @@ def _plan(root, files, old):
             if (
                 not source_hash
                 or (not exists and (previous is not None or name in dirty))
-                or (exists and not installed_copy and (tracked is None or user_changed))
+                or (exists and not installed_copy)
             ):
                 continue
         if (
@@ -610,6 +642,16 @@ def apply_update(root, stage, progress=None):
                 return False
             installed = _path(root, f"{_INTERNAL}/installed.json")
             old = _json(installed, {}).get("files", {})
+            presets = _json(_path(stage, "previous-presets.json"), {})
+            if presets.get("version") == current_version(root):
+                for name, digest in presets.get("files", {}).items():
+                    if (
+                        name in files
+                        and name.startswith("profiles/items/")
+                        and isinstance(digest, str)
+                        and _DIGEST.fullmatch(digest)
+                    ):
+                        old.setdefault(name, digest)
             changes = _plan(root, files, old)
             payload = _path(stage, "files")
             for name, expected in files.items():
@@ -644,17 +686,13 @@ def apply_update(root, stage, progress=None):
                     else:
                         dest.unlink()
                     _notify(progress, "安装文件", index, len(changes))
-                # Never claim a pre-existing custom training image as ours.
+                # Store only the release's fingerprints. A custom image never
+                # matches them, and a deliberate removal stays removed later.
                 managed = {
                     name: digest
                     for name, digest in files.items()
                     if name != "policy.json"
                 }
-                for name in tuple(managed):
-                    if name.startswith("profiles/items/"):
-                        preset = _path(root, name)
-                        if not preset.is_file() or _digest(preset) != managed[name]:
-                            del managed[name]
                 _atomic_json(installed, dict(version=version, files=managed))
                 _status(root, version, "installed", f"已更新至 {version}")
                 tx_path.unlink()

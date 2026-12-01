@@ -430,9 +430,9 @@ def menu():
     return [cmd]
 
 
-def main(argv):
+def main(argv, *, cfg=None):
     args = parser().parse_args(argv)
-    cfg = policy()
+    cfg = policy(cfg)
     if args.command == "inspect":
         if args.image:
             with Image.open(args.image) as im:

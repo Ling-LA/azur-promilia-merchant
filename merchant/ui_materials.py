@@ -193,6 +193,7 @@ class ChoiceDialog(tk.Toplevel):
         self.options[name] = var, box
         box.pack(fill="x")
         box.bind("<FocusIn>", lambda _: self.reveal(box))
+        box.bind("<Return>", self.commit)
         for key, delta in (("Up", -1), ("Down", 1)):
             box.bind(f"<{key}>", lambda _, d=delta: self.move_focus(name, d))
 
@@ -256,10 +257,11 @@ class ChoiceDialog(tk.Toplevel):
         self.update_count()
         return "break"
 
-    def commit(self):
+    def commit(self, _event=None):
         self.add_custom()
         if self.require_selection and self.require_selection() and not self.selected:
             self.message.set("请至少选择一种食谱")
-            return
+            return "break"
         self.target.set("，".join(self.selected))
         self.destroy()
+        return "break"

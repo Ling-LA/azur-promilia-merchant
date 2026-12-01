@@ -11,7 +11,7 @@ from PIL import Image
 
 from . import task_events
 from .facility import Unavailable
-from .food_recipes import configured_recipes, recipe_name
+from .food_recipes import configured_recipes, recipe_card_name, recipe_name
 from .navigation import HOME_RECEIPTS, SceneUnavailable, edges
 from .pantry_digits import pantry_digits
 from .strategy import dispatch_sites
@@ -408,9 +408,21 @@ class Home:
     def recipe_cards(self, frame):
         for column in range(5):
             x = 690 + column * 171
-            for label, (cx, cy) in self.nav.labels(frame, (x, 331, x + 168, 1225)):
-                if cy - 52 >= 331:
-                    yield label, (cx, cy - 52)
+            lines = self.nav.labels(frame, (x, 331, x + 168, 1225))
+            caption, first_y, point = "", 0, None
+            for label, (cx, cy) in sorted(lines, key=lambda line: line[1][1]):
+                if cy - 52 < 331 or not re.search(r"[\u3400-\u9fff]", label):
+                    continue
+                # Wrapped captions on one card are ~29 px apart. Card rows
+                # are ~208 px apart. Click the icon above the first line.
+                if point is not None and 0 < cy - first_y <= 38:
+                    caption += label
+                    continue
+                if point is not None:
+                    yield recipe_card_name(caption), point
+                caption, first_y, point = label, cy, (cx, cy - 52)
+            if point is not None:
+                yield recipe_card_name(caption), point
 
     def recipe(self, name):
         frame = self.kitchen()

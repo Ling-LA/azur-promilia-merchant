@@ -177,6 +177,11 @@ def next_sibling(field, sprite, reached, guard, *, work_finished=False):
     above, below = slots
     direction = prior.direction if prior else (1 if below else -1)
     available = below if direction == 1 else above
+    if not available and prior and prior.promoted:
+        # A confirmed vacancy removed the previously selected physical row.
+        # The remaining untried row may now be on the other side of F.
+        direction = -direction
+        available = below if direction == 1 else above
     if not available:
         return None, True
     remaining = min(available, prior.remaining - 1) if prior else available
@@ -189,6 +194,10 @@ def next_sibling(field, sprite, reached, guard, *, work_finished=False):
     if after is None:
         return None, True
     reduced = (above, below - 1) if direction == 1 else (above - 1, below)
+    alternate = (above - 1, below) if direction == 1 else (above, below - 1)
+    if (prior is None or prior.promoted) and after[2] == alternate:
+        direction = -direction
+        reduced = alternate
     if after[2] == reduced:
         # Removing the lower option can move F up to the surviving upper row.
         # Check the actual vacated screen position, even when F also moved.
@@ -203,6 +212,9 @@ def next_sibling(field, sprite, reached, guard, *, work_finished=False):
         # A falling tree can move the portrait with the camera. The vanished
         # slot identifies the remaining row; use the current portrait as its
         # guard anchor. This is never evidence that a point was completed.
+        remaining = sum(reduced) + 1
+        if prior:
+            remaining = min(remaining, prior.remaining - 1)
         group = SiblingOption(group.row, after[1], reduced, direction, remaining)
         still = group.observe(field, sprite, empty_dy=vacant_offset)
         if still and still[2] == reduced:
@@ -260,7 +272,7 @@ def _empty_local_slots(field, frame, offsets):
 
 @dataclass(frozen=True)
 class LocalSibling:
-    """A remaining, named interaction after tracking moved to a distant node."""
+    """A remaining, named interaction after tracking moved to another node."""
 
     row: tuple
     shape: str | None
@@ -271,14 +283,26 @@ class LocalSibling:
     original_positions: tuple
 
     def _world_marker(self, field, sprite, frame):
-        from .field import Marker
+        from .field import Marker, PickupFeedback
+        from .world_motion import world_motion
 
+        if self.marker is PickupFeedback.CLEARED:
+            # There is no new bearing to corroborate this slot. Require static
+            # world terrain as well as the minimap and the physical row checks.
+            if (
+                field.marker(frame, sprite) is None
+                and stationary_minimap(self.reference, frame)
+                and world_motion(self.reference, frame).state == "still"
+            ):
+                return self.marker
+            return None
         seen = field.marker(frame, sprite, self.marker)
         if (
             isinstance(seen, Marker)
-            and seen.metres is not None
-            and seen.metres > 6
-            and abs(seen.metres - self.marker.metres) <= 2
+            and (
+                self.marker.metres is None
+                or (seen.metres is not None and abs(seen.metres - self.marker.metres) <= 2)
+            )
             and math.hypot(seen.x - self.marker.x, seen.y - self.marker.y) <= 45
             and stationary_minimap(self.reference, frame)
         ):
@@ -286,7 +310,7 @@ class LocalSibling:
         return None
 
     def ready(self, field, sprite, frame):
-        """Recheck the distant bearing and the selected surviving slot before F."""
+        """Recheck the new bearing and the selected surviving slot before F."""
         return bool(
             self._world_marker(field, sprite, frame)
             and _local_positions(field, frame, self.row, self.shape)
@@ -298,6 +322,8 @@ class LocalSibling:
 
     def after_pick(self, field, sprite, on_frame=None):
         """Return (observed world marker, next local option) after one row truly vanished."""
+        from .field import Marker
+
         observed = None
         previous_marker = None
         for attempt in range(2):
@@ -309,10 +335,13 @@ class LocalSibling:
             marker = self._world_marker(field, sprite, frame)
             if marker is None:
                 return None
-            if previous_marker and (
+            if isinstance(previous_marker, Marker) and (
                 math.hypot(marker.x - previous_marker.x, marker.y - previous_marker.y)
                 > 40
-                or abs(marker.metres - previous_marker.metres) > 2
+                or (
+                    marker.metres is not None and previous_marker.metres is not None
+                    and abs(marker.metres - previous_marker.metres) > 2
+                )
             ):
                 return None
             previous_marker = marker
@@ -351,7 +380,7 @@ class LocalSibling:
 
 def local_sibling_after_handoff(field, item, sprite, reached, guard, following):
     """Use the near row group verified before the previous F and a confirmed handoff."""
-    from .field import Marker, SOURCE_OUTPUTS
+    from .field import Marker, PickupFeedback, SOURCE_OUTPUTS
 
     slots = reached.get("same_rows")
     if not slots and reached.get("sibling"):
@@ -366,11 +395,19 @@ def local_sibling_after_handoff(field, item, sprite, reached, guard, following):
         or not isinstance(old, Marker)
         or old.metres is None
         or old.metres > 6
-        or not isinstance(following, Marker)
-        or following.metres is None
-        or following.metres <= 6
+        or (not isinstance(following, Marker) and following is not PickupFeedback.CLEARED)
     ):
         return None
+    if isinstance(following, Marker):
+        separation = math.hypot(following.x - old.x, following.y - old.y)
+        if following.metres is None and separation <= 120:
+            return None
+        if following.metres is not None and following.metres <= 6 and (
+            abs(following.metres - old.metres) < 6 and separation <= 90
+        ):
+            # A small wobble around the old nearby portrait is not a handoff.
+            # For an overlapping pin use next_sibling's original-marker guards.
+            return None
     current = field.resource_row(guard)
     if not current or not field.same_resource_row(guard, expected, observed=current):
         return None

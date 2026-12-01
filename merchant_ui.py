@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import messagebox
 from uuid import uuid4
 
-from merchant.strategy import policy
+from merchant.strategy import policy, saved_settings
 from merchant.task_events import record_steps, step
 from merchant.ui_activity import (
     ActivityState,
@@ -31,6 +31,24 @@ from merchant.vision import ROOT
 
 
 SETTINGS = ROOT / "policy.json"
+
+
+@contextlib.contextmanager
+def settings_write_lock():
+    path = SETTINGS.parent / "data" / "settings.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        # Closing the descriptor releases the independent settings lock.
+        yield
 
 
 def worker(folder):
@@ -50,7 +68,15 @@ def worker(folder):
             step("启动任务", COMMANDS.get(args[0], args[0]))
             from merchant_tool import main
 
-            main(args)
+            try:
+                snapshot = (folder / "policy.json").read_text(encoding="utf-8")
+            except FileNotFoundError:
+                main(args)
+            else:
+                cfg = json.loads(snapshot)
+                if not isinstance(cfg, dict):
+                    raise ValueError("任务策略快照应为对象")
+                main(args, cfg=cfg)
             print(f"[{datetime.now():%H:%M:%S}] 任务完成", flush=True)
         except Exception as err:
             print(f"[{datetime.now():%H:%M:%S}] 任务停止 · {err}", flush=True)
@@ -121,17 +147,47 @@ class Panel(Dashboard):
         self.timer = None
         self.save_timer = None
         self.dirty = set()
+        self.syncing_settings = False
         super().__init__(root, self.read_settings())
+        root.bind("<FocusIn>", self.on_settings_focus, add="+")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>", self.on_destroy, add="+")
         self.timer = root.after(160, self.tick)
 
     @staticmethod
     def read_settings():
+        cfg = policy(saved_settings(SETTINGS))
+        return {
+            "gather_targets": "月麻",
+            "gather_nodes": 1,
+            "sale_only": "",
+            "food_recipe": "" if cfg["food_auto_select"] else "惊奇爆谷",
+            "ui_produce_slot": 1,
+            "ui_produce_need": 1,
+            "ui_produce_count": 1,
+            **cfg,
+        }
+
+    def sync_settings(self, cfg):
+        self.syncing_settings = True
         try:
-            return policy(json.loads(SETTINGS.read_text(encoding="utf-8-sig")))
-        except FileNotFoundError:
-            return policy()
+            for key, var in self.settings_vars.items():
+                if key not in self.dirty:
+                    value = (
+                        cfg[key] if isinstance(var, tk.BooleanVar) else str(cfg[key])
+                    )
+                    if var.get() != value:
+                        var.set(value)
+        finally:
+            self.syncing_settings = False
+        self.update_options()
+
+    def on_settings_focus(self, event):
+        if event.widget is self.root:
+            try:
+                self.sync_settings(self.read_settings())
+            except (ValueError, OSError) as err:
+                self.status.set(f"设置读取失败 · {err}")
 
     def setting_value(self, key):
         value = self.settings_vars[key].get()
@@ -163,9 +219,6 @@ class Panel(Dashboard):
         )
         return policy(cfg)
 
-    def snapshot(self):
-        return self.updated_settings(self.read_settings(), self.settings_vars)
-
     def persist(self, cfg):
         path = SETTINGS.with_suffix(f".{uuid4().hex}.tmp")
         try:
@@ -182,6 +235,8 @@ class Panel(Dashboard):
             self.save_timer = None
 
     def changed(self, key):
+        if self.syncing_settings:
+            return
         self.dirty.add(key)
         self.update_options()
         self.cancel_save_timer()
@@ -199,24 +254,26 @@ class Panel(Dashboard):
         if not self.dirty:
             return
         try:
-            cfg = self.read_settings()
-            saved = set()
-            error = None
-            for key in self.settings_vars:
-                if key not in self.dirty or key in saved:
-                    continue
-                keys = {key}
-                if key in {"food_auto_select", "food_recipe"}:
-                    keys = {"food_auto_select", "food_recipe"}
-                try:
-                    cfg = self.updated_settings(cfg, keys)
-                except ValueError as exc:
-                    error = exc
-                else:
-                    saved.update(keys)
-            if saved:
-                self.persist(cfg)
-                self.dirty.difference_update(saved)
+            with settings_write_lock():
+                cfg = self.read_settings()
+                saved = set()
+                error = None
+                for key in self.settings_vars:
+                    if key not in self.dirty or key in saved:
+                        continue
+                    keys = {key}
+                    if key in {"food_auto_select", "food_recipe"}:
+                        keys = {"food_auto_select", "food_recipe"} & self.dirty
+                    try:
+                        cfg = self.updated_settings(cfg, keys)
+                    except ValueError as exc:
+                        error = exc
+                    else:
+                        saved.update(keys)
+                if saved:
+                    self.persist(cfg)
+                    self.dirty.difference_update(saved)
+            self.sync_settings(cfg)
             self.status.set(f"未保存 · {error}" if self.dirty else "设置已自动保存")
         except (ValueError, OSError) as err:
             self.status.set(f"自动保存失败 · {err}")
@@ -225,15 +282,18 @@ class Panel(Dashboard):
         if self.busy:
             return
         try:
-            cfg = self.snapshot()
-            args = task_arguments(
-                command,
-                cfg,
-                slot=self.slot.get(),
-                need=self.need.get(),
-                count=self.batch.get(),
-            )
-            self.persist(cfg)
+            with settings_write_lock():
+                cfg = self.read_settings()
+                self.sync_settings(cfg)
+                cfg = self.updated_settings(cfg, self.settings_vars)
+                args = task_arguments(
+                    command,
+                    cfg,
+                    slot=self.slot.get(),
+                    need=self.need.get(),
+                    count=self.batch.get(),
+                )
+                self.persist(cfg)
             self.cancel_save_timer()
             self.dirty.clear()
             self.status.set("设置已自动保存")
@@ -241,6 +301,9 @@ class Panel(Dashboard):
             folder.mkdir(parents=True)
             (folder / "args.json").write_text(
                 json.dumps(args, ensure_ascii=False), encoding="utf-8"
+            )
+            (folder / "policy.json").write_text(
+                json.dumps(cfg, ensure_ascii=False), encoding="utf-8"
             )
             process = spawn_worker(folder, elevated=command != "pending")
             self.bind_job(folder, args, process)
@@ -331,15 +394,15 @@ class Panel(Dashboard):
                 self.follow_latest()
             self.stage.set(self.activity.phase)
             if not self.stopping:
-                self.badge.set(
-                    "等待中"
-                    if (
-                        self.presenter.state == "等待"
-                        or self.activity.phase.startswith("等待")
-                    )
-                    and self.activity.phase != "等待运行记录"
-                    else "运行中"
-                )
+                if self.activity.phase in {"已停止", "已失败", "已完成"}:
+                    self.badge.set(self.activity.phase)
+                elif self.activity.phase != "等待运行记录" and (
+                    self.presenter.state == "等待"
+                    or self.activity.phase.startswith("等待")
+                ):
+                    self.badge.set("等待中")
+                else:
+                    self.badge.set("运行中")
             self.next_check.set(self.activity.next_check or "—")
             detail = self.activity.display_detail
             if detail and detail != self.activity.next_check:
@@ -439,7 +502,9 @@ class Panel(Dashboard):
                     or self.activity.phase == "已停止"
                     or code not in (0, None)
                 )
-                if stopped:
+                if self.activity.phase == "已失败":
+                    result = "已失败"
+                elif stopped:
                     result = "已停止"
                 else:
                     result = (
@@ -450,7 +515,7 @@ class Panel(Dashboard):
                 self.stage.set(result)
                 self.badge.set(result)
                 self.next_check.set("—")
-                if self.activity.phase not in {"已停止", "已完成"}:
+                if self.activity.phase not in {"已停止", "已失败", "已完成"}:
                     self.task_detail.set(
                         f"工作进程已退出（退出码 {code}）。"
                         if code is not None

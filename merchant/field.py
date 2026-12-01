@@ -2815,13 +2815,15 @@ class Field:
                         sprite, samples=8, require_distance=False
                     )
                     if late is not None:
-                        same_position = (
-                            math.hypot(late.x - origin.x, late.y - origin.y) <= 45
-                        )
+                        shift = math.hypot(late.x - origin.x, late.y - origin.y)
                         same_range = (
                             late.metres is None
                             or origin.metres is None
                             or abs(late.metres - origin.metres) <= 2
+                        )
+                        same_position = shift <= 45 or (
+                            shift <= 90 and late.metres is not None and origin.metres is not None
+                            and max(late.metres, origin.metres) <= 6
                         )
                         following = (
                             PickupFeedback.UNKNOWN
@@ -2899,7 +2901,7 @@ class Field:
                         # can acquire the next row before a catalogue visit.
                         examined_siblings = False
                         self.log(f"{item} 已收到目标掉落，继续在大世界寻找附近的采集点。", flush=True)
-                    elif not world_target_visible:
+                    elif not world_target_visible and following is not PickupFeedback.CLEARED:
                         break
                 else:
                     world_target_visible = False
@@ -2914,6 +2916,7 @@ class Field:
                         f"{item} 第 {completed}/{points} 点已采，世界自动追踪下一点（{distance}）。",
                         flush=True,
                     )
+                if isinstance(following, Marker) or following is PickupFeedback.CLEARED:
                     if not visual_trial and unconfirmed < 3:
                         available = (
                             points - completed - (0 if verify_points else unconfirmed)
@@ -2952,6 +2955,8 @@ class Field:
                             and before + visible_units >= target_stock
                         ):
                             break
+                    if following is PickupFeedback.CLEARED and not drop_units:
+                        break
                 if visual_trial:
                     self.log(
                         f"近点资源选项已试采一次，复核 {item} 的实际库存。", flush=True
@@ -3123,8 +3128,9 @@ class Field:
             drops.baseline(frame)
             health.drops = drops
             label = "同名资源" if local.row[1].startswith(CAPTION_PREFIX) else local.row[1]
+            tracking = "原标已消失" if following is PickupFeedback.CLEARED else "追踪标记已切换"
             self.log(
-                f"{item} 远标已切换，先采脚边已核实的「{label}」。", flush=True
+                f"{item} {tracking}，先采脚边已核实的「{label}」。", flush=True
             )
             self.harvest(item, work, health, receipt)
             self.check_batch_expiry(day, before_pick)

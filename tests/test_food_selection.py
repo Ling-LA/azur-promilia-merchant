@@ -1,8 +1,8 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from merchant.facility import Facility, Unavailable
-from merchant.food_recipes import configured_recipes
+from merchant.food_recipes import KNOWN_FOOD_RECIPES, configured_recipes
 from merchant.home import Home
 from merchant.navigation import Navigation, SceneUnavailable
 from merchant.ocr import OCR
@@ -58,6 +58,8 @@ class CookingSelection(unittest.TestCase):
             self.assertLess(abs(y - 466), 10)
         self.assertIn("清爽沙拉", cards)
         self.assertIn("卷卷蛋饼", cards)
+        self.assertEqual(set(cards), set(KNOWN_FOOD_RECIPES))
+        self.assertLess(abs(cards["璐璐卡爱心药膳(改)"][1] - 1089), 8)
         self.home.ocr = ocr
         self.home.fac = Facility(None, self.home.nav.r, None)
         self.home.nav = Mock()
@@ -66,6 +68,19 @@ class CookingSelection(unittest.TestCase):
         self.assertEqual((selected, stock), ("普通玉米煎饼", 0))
         _, effect, portions = self.home.food_preview(frame, selected, stock)
         self.assertEqual((effect, portions), (23, 85))
+
+    def test_wrapped_caption_can_locate_but_cannot_authorize_a_different_recipe(self):
+        frame = Mock()
+        self.home.nav.labels.side_effect = lambda _, box: (
+            [("璐璐卡爰心", (946, 1141)), ("膳（改）", (959, 1170))] if box[0] == 861 else []
+        )
+        self.assertEqual(list(self.home.recipe_cards(frame)), [("璐璐卡爱心药膳(改)", (946, 1089))])
+        self.home.nav.wait.return_value = (frame, "kitchen")
+        self.home.fac.product.return_value = ("普通璐璐卡营养餐", 3, 1)
+        with patch("merchant.home.miniature", return_value=0), patch("merchant.home.difference", return_value=0):
+            self.assertEqual(list(self.home.cooking_candidates(["璐璐卡爱心药膳(改)"])), [])
+        self.home.nav.click.assert_called_once_with(946, 1089)
+        self.home.fac.do.assert_not_called()
 
     def test_a_players_satiety_cannot_qualify_a_recipe_for_the_pets_table(self):
         self.home.kitchen_quantity = Mock(return_value=("pot", 1))
