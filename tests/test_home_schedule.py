@@ -515,6 +515,12 @@ class HomeScheduleTests(unittest.TestCase):
         self.watch()
         self.assertEqual(self.events, ["collect", "orders", "market"])
 
+    def test_seed_only_still_runs_collection_stage(self):
+        self.cfg.update(daily_building=False, daily_ranch=False, daily_food=False,
+                        daily_dispatch=False, daily_seeds=True)
+        self.watch()
+        self.house.collect_daily.assert_called_once_with(self.cfg)
+
     def test_dispatch_uses_already_seen_orders_until_reset_without_board_visit(self):
         self.now = self.now.replace(hour=3, minute=20)
         cards = [

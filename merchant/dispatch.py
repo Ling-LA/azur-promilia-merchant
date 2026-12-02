@@ -374,6 +374,10 @@ def roster_edges(frame):
     return cv2.Canny(np.asarray(frame.crop((68, 200, 788, 1240)).convert("L")), 60, 140)
 
 
+class RosterMoved(SceneUnavailable):
+    """The visible roster could not be related to the last confirmed row."""
+
+
 def scroll_distance(old, new):
     # Both frames contain the same columns. Search only the movement allowed by
     # this wheel gesture, so the repeated pedestals in an empty house cannot
@@ -381,9 +385,28 @@ def scroll_distance(old, new):
     template = new[70:600]
     scores = cv2.matchTemplate(old[70:774], template, cv2.TM_CCORR_NORMED).ravel()
     offset = int(np.argmax(scores))
-    if scores[offset] < 0.38:
-        raise SceneUnavailable("未能核实小屋名单滚动后的行位置")
-    return offset
+    if scores[offset] >= 0.38 and offset < len(scores) - 2:
+        return offset
+    # A client's wheel settings can move more than the original 174px search
+    # range. Require independent columns to agree before extending it.
+    offsets = []
+    for left in (0, 193, 386, 579):
+        art = new[85:525, left : left + 125]
+        if np.count_nonzero(art) < 400:
+            continue
+        values = cv2.matchTemplate(
+            old[85:1000, left : left + 125], art, cv2.TM_CCORR_NORMED
+        ).ravel()
+        pos = int(np.argmax(values))
+        others = values.copy()
+        others[max(0, pos - 6) : pos + 7] = 0
+        if values[pos] >= 0.38 and values[pos] - others.max() > 0.06:
+            offsets.append(pos)
+    for pos in offsets:
+        consistent = [i for i in offsets if abs(i - pos) <= 3]
+        if len(consistent) >= 2 and len(consistent) > len(offsets) // 2:
+            return round(float(np.median(consistent)))
+    raise RosterMoved("未能核实小屋名单滚动后的行位置")
 
 
 def visible_bases(scroll):
@@ -590,12 +613,18 @@ class Dispatch:
         self.game.sleep(0.45)
         return self.nav.wait({scene})[0]
 
-    def advance(self, scene, frame):
+    def advance(self, scene, frame, ticks=3):
         old = roster_edges(frame)
-        self.game.scroll(420, 722, -3)
+        self.game.scroll(420, 722, -ticks)
         self.game.sleep(0.48)
-        after = self.nav.wait({scene})[0]
-        return after, scroll_distance(old, roster_edges(after))
+        for attempt in range(3):
+            after = self.nav.wait({scene})[0]
+            try:
+                return after, scroll_distance(old, roster_edges(after))
+            except RosterMoved:
+                if attempt == 2:
+                    raise
+                self.game.sleep(0.23)
 
     def labor_profiles(self, candidates):
         result = {}
@@ -669,7 +698,16 @@ class Dispatch:
     def scan(self, scene):
         for attempt in range(2):
             self.unrated = 0
-            plan = self.scan_once(scene)
+            try:
+                plan = self.scan_once(scene)
+            except RosterMoved:
+                if attempt:
+                    raise
+                self.runner.log(
+                    "名单滚动未对齐，回到首屋以小步滚动重新扫描。", flush=True
+                )
+                self.small_steps = True
+                continue
             if plan is not None:
                 return plan
             if not attempt:
@@ -740,7 +778,11 @@ class Dispatch:
                     if c in fits
                 )
                 seen.update(rows.values())
-                frame, shift = self.advance(scene, frame)
+                frame, shift = (
+                    self.advance(scene, frame, 1)
+                    if getattr(self, "small_steps", False)
+                    else self.advance(scene, frame)
+                )
                 if shift <= 3:
                     break
                 scroll += shift
@@ -768,16 +810,27 @@ class Dispatch:
 
     def show_row(self, scene, house, row):
         self.go_house(scene, house)
-        frame = self.top(scene)
-        scroll = 0
-        while True:
-            wanted = dict(visible_bases(scroll)).get(row)
-            if wanted is not None:
-                return frame, wanted
-            frame, shift = self.advance(scene, frame)
-            if shift <= 3:
-                return frame, None
-            scroll += shift
+        for ticks in (3, 1):
+            frame = self.top(scene)
+            scroll = 0
+            for _ in range(120):
+                wanted = dict(visible_bases(scroll)).get(row)
+                if wanted is not None:
+                    return frame, wanted
+                try:
+                    frame, shift = self.advance(scene, frame, ticks)
+                except RosterMoved:
+                    if ticks == 1:
+                        raise
+                    self.runner.log(
+                        f"小屋{house}号名单滚动未对齐，从顶部以单格滚动复核第{row + 1}行。",
+                        flush=True,
+                    )
+                    break
+                if shift <= 3:
+                    return frame, None
+                scroll += shift
+        raise RosterMoved("小屋名单未能在限定步数内定位")
 
     def locate(self, scene, entry):
         frame, wanted = self.show_row(scene, entry.house, entry.row)
@@ -818,6 +871,32 @@ class Dispatch:
             .astype(np.float32)
         )
         self.nav.go(scene)
+        try:
+            result = self._recover_candidate(row_id, payload, original, scene, column)
+        except RosterMoved:
+            result = False
+        if result:
+            return result
+        # Full capacity settles the operational goal even if the old portrait
+        # moved. Record this separately from a verified individual assignment.
+        total = payload["capacity"]
+        for _ in range(3):
+            frame = self.nav.wait({scene})[0]
+            if capacity(self.ocr, frame, scene) != (total, total):
+                return False
+            self.game.sleep(0.2)
+        self.runner.db.finish(
+            row_id,
+            "superseded",
+            f"三帧确认已满员 {total}/{total}，原候选归属未核实，结束这笔派遣复核",
+        )
+        self.runner.log(
+            f"流水 {row_id} 已复核：场所已满员 {total}/{total}，继续后续任务。",
+            flush=True,
+        )
+        return "superseded"
+
+    def _recover_candidate(self, row_id, payload, original, scene, column):
         frame, base = self.show_row(scene, payload["house"], payload["row"])
         if base is None:
             return False
@@ -968,6 +1047,8 @@ class Dispatch:
                             f"小屋{entry.house}号候选派遣未生效，继续核对下一位。",
                             flush=True,
                         )
+                    elif outcome == "superseded":
+                        used = total
                     else:
                         assigned += 1
                         used += 1

@@ -36,6 +36,7 @@ class RolloverTests(unittest.TestCase):
             daily_sell=False,
             daily_food=False,
             daily_building=False,
+            daily_seeds=False,
             daily_ranch=False,
             daily_dispatch=False,
         )

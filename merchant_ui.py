@@ -128,6 +128,60 @@ def spawn_worker(folder, *, elevated):
 
 
 class Panel(Dashboard):
+    def choose_game_entry(self):
+        from merchant.game_launch import choose_entry
+        try:
+            path = choose_entry(self.root.winfo_id())
+        except OSError as error:
+            self.status.set(str(error))
+            return
+        if not path:
+            return
+        if path.suffix.lower() != ".lnk" and path.name.lower() not in {"azurpromilia.exe", "launcher.exe"}:
+            messagebox.showerror("游戏启动入口", "请选择游戏快捷方式、AzurPromilia.exe 或 launcher.exe。", parent=self.root)
+            return
+        try:
+            with settings_write_lock():
+                cfg = self.read_settings()
+                cfg["game_entry"] = str(path)
+                self.persist(cfg)
+        except (OSError, ValueError) as error:
+            self.status.set(f"启动入口保存失败 · {error}")
+            return
+        self.status.set(f"启动入口已保存 · {path.name}")
+        return path
+
+    def launch_game(self):
+        from merchant.game_launch import game_entry, game_open, launch
+
+        if game_open():
+            self.status.set("游戏窗口已打开")
+            return
+        entry = game_entry(self.read_settings().get("game_entry")) or self.choose_game_entry()
+        if not entry:
+            return
+        self.launch_button.configure(state="disabled")
+        messages = SimpleQueue()
+
+        def run():
+            try:
+                result = launch(entry, lambda msg: messages.put((False, msg)))
+            except Exception as error:
+                result = f"启动游戏未完成 · {error}"
+            messages.put((True, result))
+
+        def update():
+            while not messages.empty():
+                done, msg = messages.get_nowait()
+                self.status.set(msg)
+                if done:
+                    self.launch_button.configure(state="normal")
+                    return
+            self.root.after(150, update)
+
+        Thread(target=run, daemon=True).start()
+        update()
+
     def __init__(self, root, *, jobs_dir=None, discover=True):
         self.jobs_dir = Path(jobs_dir) if jobs_dir is not None else ROOT / "data/jobs"
         self.proc = self.folder = self.tail = None

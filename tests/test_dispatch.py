@@ -30,6 +30,7 @@ from merchant.dispatch import (
     roster_edges,
     same_portrait,
     scroll_distance,
+    RosterMoved,
     visible_bases,
 )
 from merchant.navigation import Navigation
@@ -219,6 +220,57 @@ class DispatchReplay(unittest.TestCase):
                         portrait(before, 2, 353 + 195 * row), portrait(after, 2, base)
                     )
                 )
+
+    def test_large_windowed_scroll_requires_agreement_across_columns(self):
+        import numpy as np
+        from PIL import Image
+
+        # The 1.0.2 search ended at 174 pixels regardless of wheel settings.
+        base = self.frame("house-house1-top").resize((1280, 720)).resize((2560, 1440))
+        old = roster_edges(base)
+        new = np.zeros_like(old)
+        new[:-280] = old[280:]
+        new[:, :125] = 0
+        self.assertEqual(scroll_distance(old, new), 280)
+        with self.assertRaises(RosterMoved):
+            scroll_distance(old, roster_edges(Image.new("RGB", base.size)))
+
+    def test_recovery_reanchors_without_a_second_assignment_click(self):
+        frame = self.frame("dispatch-123-after")
+        d = Dispatch(Mock())
+        d.go_house = Mock()
+        d.top = Mock(return_value=frame)
+        d.advance = Mock(side_effect=[RosterMoved(), (frame, 134)])
+        self.assertIsNotNone(d.show_row(LABOR, 5, 5)[1])
+        self.assertEqual(d.top.call_count, 2)
+        self.assertEqual([c.args[2] for c in d.advance.call_args_list], [3, 1])
+        d.nav.click.assert_not_called()
+
+    def test_already_full_house_resolves_old_action_without_attributing_a_pet(self):
+        frame = self.frame("dispatch-123-after")
+        runner = Mock()
+        d = Dispatch(runner)
+        d.show_row = Mock(side_effect=RosterMoved())
+        runner.nav.wait.return_value = (frame, LABOR)
+        data = portrait(frame, 2, 1133).astype("uint8").tobytes()
+        payload = dict(
+            scene=LABOR,
+            house=5,
+            row=7,
+            column=2,
+            before=26,
+            capacity=27,
+            portrait=base64.b64encode(zlib.compress(data)).decode(),
+        )
+        with patch(
+            "merchant.dispatch.capacity", side_effect=[(27, 27), (27, 27), (26, 27)]
+        ):
+            self.assertFalse(d.recover(15, payload))
+            runner.db.finish.assert_not_called()
+        with patch("merchant.dispatch.capacity", return_value=(27, 27)):
+            self.assertEqual(d.recovery_outcome(15, payload), "superseded")
+        self.assertEqual(runner.db.finish.call_args.args[:2], (15, "superseded"))
+        runner.nav.click.assert_not_called()
 
     def test_real_labor_description_compares_like_effects(self):
         frame = self.frame("house-hover-labor_management")

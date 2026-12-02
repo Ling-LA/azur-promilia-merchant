@@ -235,6 +235,7 @@ class StartupWindowTests(unittest.TestCase):
             patch.object(self.root, "mainloop"),
             patch.object(updater, "check_update") as check,
             patch.object(ui_startup, "Startup") as startup,
+            patch("merchant.runtime.ready_for_dashboard", return_value=True),
             patch("merchant_ui.Panel") as panel,
         ):
             with patch.object(sys, "argv", [str(launch)]):

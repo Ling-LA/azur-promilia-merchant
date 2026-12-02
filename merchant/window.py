@@ -95,6 +95,10 @@ class Stopped(RuntimeError):
     pass
 
 
+class GameNotRunning(Stopped):
+    """No game client window is available to attach to."""
+
+
 class PointerMissed(Stopped):
     """The pointer did not reach the target before a button press."""
 
@@ -132,8 +136,12 @@ class Game:
     def __init__(self):
         self.hwnd = user32.FindWindowW("UnityWndClass", "AzurPromilia")
         if not self.hwnd:
-            raise Stopped("未找到 AzurPromilia 游戏窗口")
+            raise GameNotRunning("未找到 AzurPromilia 游戏窗口")
         self.stopping = False
+
+    def prepare_task(self, reader, *, launched):
+        from .game_login import enter_game
+        enter_game(self, reader, already_running=not launched)
 
     def focus(self):
         if user32.IsIconic(self.hwnd):
@@ -250,6 +258,19 @@ class Game:
     def scroll(self, x, y, ticks):
         self.move(x, y)
         self.wheel(ticks)
+
+    def drag(self, start, end, *, hold=0):
+        """Drag between two client coordinates, releasing even after a focus loss."""
+        self.move(*start)
+        self.check()
+        send(Mouse(0, 0, 0, 2))
+        try:
+            if hold:
+                self.sleep(hold)
+            for i in range(1, 9):
+                self.move(*(round(a + (b - a) * i / 8) for a, b in zip(start, end)))
+        finally:
+            send(Mouse(0, 0, 0, 4))
 
     def wheel(self, ticks):
         self.check()

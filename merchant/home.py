@@ -110,10 +110,17 @@ class Home:
             task_events.step("检查家园设施", "建筑列表与耕作小屋")
             for scene, received in self.fac.collect_home_outputs().items():
                 results[names[scene]] = "已收取" if received else "无可收取产出"
+        if cfg.get("daily_seeds", False):
+            results["耕作小屋补种"] = self.fill_seeds()
         labor, ranch = dispatch_sites(cfg, legacy_default=False)
         if labor or ranch:
             results["奇波派遣"] = self.dispatch(labor=labor, ranch=ranch)
         return results
+
+    def fill_seeds(self):
+        from .farm_seeds import FarmSeeds
+
+        return FarmSeeds(self.nav).fill()
 
     def dispatch(self, *, labor=True, ranch=True):
         from .dispatch import Dispatch

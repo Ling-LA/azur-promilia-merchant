@@ -1,4 +1,4 @@
-"""Build both GitHub Release attachments from committed application files."""
+"""Build the Windows distribution and the backward-compatible update assets."""
 
 import argparse
 import hashlib
@@ -43,7 +43,15 @@ def build(output, revision="HEAD"):
     path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
-    return archive, path
+    # The 1.0.2 updater validates each path before installing an update.
+    # New installations also get a native entry that can run before Python exists.
+    windows = output / f"azur-promilia-merchant-{version}-windows.zip"
+    with ZipFile(archive) as app, ZipFile(windows, "w", ZIP_DEFLATED) as full:
+        for name in app.namelist():
+            full.writestr(name, app.read(name))
+        for name in ("启动行商.vbs", "tools/install_python.ps1"):
+            full.writestr(name, git("show", f"{commit}:{name}"))
+    return archive, path, windows
 
 
 if __name__ == "__main__":

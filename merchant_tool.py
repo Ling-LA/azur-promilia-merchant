@@ -1,4 +1,5 @@
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 import json
 from pathlib import Path
@@ -12,6 +13,7 @@ from merchant.engine import GameDayChanged, ReceiptPending, Runner, identity
 from merchant.facility import NoUsableSource
 from merchant.field import Field
 from merchant.home import Home
+from merchant.game_login import attach_game
 from merchant.navigation import Navigation, OrderEntryUnavailable, SceneUnavailable
 from merchant.ocr import OCR, OCRUnavailable
 from merchant.routes import teach
@@ -79,7 +81,7 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
     enabled = []
     if (
         cfg.get("daily_building", True) or cfg.get("daily_ranch", True)
-        or any(dispatch_sites(cfg))
+        or any(dispatch_sites(cfg)) or cfg.get("daily_seeds", False)
     ):
         enabled.append("collect")
     if cfg.get("daily_food", True):
@@ -164,7 +166,7 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
                     and any(stage in stored for stage in enabled)
                 )
                 if resume_orders:
-                    labels = {"collect": "收产与派遣", "food": "补餐"}
+                    labels = {"collect": "收产、补种与派遣", "food": "补餐"}
                     schedule = "、".join(
                         f"{labels[stage]} {due:%H:%M}"
                         for stage, due in home_due.items()
@@ -348,6 +350,7 @@ def parser():
         ("pending", "查看待核对操作"),
         ("collect-buildings", "点击家园中枢建筑篮子"),
         ("collect-ranch", "点击家园中枢牧场篮子"),
+        ("fill-seeds", "按星级从高到低补满耕作小屋种子空位"),
         ("dispatch", "填补劳作管理和牧场管理的奇波空位"),
         ("cook", "按指定食谱制作并领取食物"),
         ("feed", "饱腹低于 1000 时用已有食物补至设定值"),
@@ -437,6 +440,12 @@ def main(argv, *, cfg=None):
         if args.image:
             with Image.open(args.image) as im:
                 frame = normalize_frame(im)
+        elif cfg.get("background_run"):
+            from merchant.background import BackgroundGame
+
+            game = BackgroundGame()
+            game.open_control()
+            frame = game.frame()
         else:
             game = Game()
             game.focus()
@@ -467,12 +476,19 @@ def main(argv, *, cfg=None):
         row = db.pending()
         show(dict(row) if row else [])
         return
-    with db.exclusive():
+    with db.exclusive(), ExitStack() as session:
         if args.command == "resolve":
             db.finish(args.id, args.outcome, "用户在游戏内核对")
             return
         step("连接游戏窗口", "定位客户端并初始化中文识别")
-        game = Game()
+        if cfg.get("background_run"):
+            if args.command == "teach":
+                raise Stopped("手动录制路线需要前台输入，请先关闭后台运行")
+            from merchant.background import BackgroundGame
+            game, launched = attach_game(BackgroundGame, cfg)
+            session.enter_context(game.session())
+        else:
+            game, launched = attach_game(Game, cfg)
         reader = Reader(OCR())
         if args.command == "teach":
             inputs = {}
@@ -495,12 +511,16 @@ def main(argv, *, cfg=None):
             )
             return
         try:
-            step("切换游戏前台", "等待游戏窗口就绪")
+            step("检查后台窗口" if cfg.get("background_run") else "切换游戏前台", "等待游戏窗口就绪")
             game.focus()
         except FocusLost:
-            if args.command not in {"watch", "dispatch"}:
+            if not launched and args.command not in {"watch", "dispatch"}:
                 raise
-            wait_for_daily_check(game, datetime.now(GAME_ZONE))
+            if not launched:
+                wait_for_daily_check(game, datetime.now(GAME_ZONE))
+        game.prepare_task(reader, launched=launched)
+        if cfg.get("background_run"):
+            game.verify_world_controls(Navigation(game, reader))
         if args.command == "watch":
             with keep_system_awake():
                 return run_daily(
@@ -521,6 +541,9 @@ def main(argv, *, cfg=None):
         step("检查未完成流水")
         runner.reconcile()
         home = Home(runner)
+        if args.command == "fill-seeds":
+            show(home.fill_seeds())
+            return
         if args.command in {"collect-buildings", "collect-ranch"}:
             show(
                 home.baskets(

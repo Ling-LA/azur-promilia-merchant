@@ -152,6 +152,8 @@ class Navigation:
             self.refs.update(refs)
 
     def scene(self, frame):
+        from .farm_seeds import warehouse_open
+
         # Both the world hotkeys and a target can be visible behind this pane.
         # The combat observer and collection code must receive a fresh world frame.
         friend_state = friend_panel_state(frame)
@@ -167,6 +169,8 @@ class Navigation:
             return "item_reward" if self.item_receipt(frame) else "daily_gift"
         if self.map_pin_editor(frame):
             return "map_pin_editor"
+        if warehouse_open(frame):
+            return "seed_store"
         scene = self.r.scene(frame)
         if scene in {"map", "unknown"} and map_place_panel(self, frame):
             if waypoint_details(self, frame, map_confirmed=True):
@@ -642,6 +646,15 @@ class Navigation:
                     raise SceneUnavailable("Esc 菜单中未识别到家园中枢入口")
                 self.click(*entry)
                 self.wait({"hub"})
+            elif current == "hub" and dest == "seed_store":
+                self.click(*home["farm"])
+                self.wait({"farm"} | HOME_RECEIPTS)
+            elif current == "farm" and dest == "seed_store":
+                self.click(2100, 1284)
+                self.wait({"seed_store"})
+            elif current == "seed_store":
+                self.press("ESC")
+                self.wait({"farm"})
             elif current == "hub" and dest == "ranch_management":
                 self.click(*home["ranch"])
                 self.wait({"ranch"} | HOME_RECEIPTS)

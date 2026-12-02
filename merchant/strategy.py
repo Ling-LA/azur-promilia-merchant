@@ -56,9 +56,11 @@ def policy(cfg=None):
     cfg.setdefault("food_batch", 8)
     cfg["food_target_satiety"] = food_target(cfg)
     cfg.setdefault("food_auto_select", "food_recipe" not in cfg)
+    if type(cfg.setdefault("background_run", False)) is not bool:
+        raise ValueError("后台运行开关必须为布尔值")
     for key in (
         "daily_orders", "auto_refresh", "auto_craft", "auto_field_supply", "daily_sell",
-        "daily_building", "daily_ranch", "daily_food", "daily_dispatch",
+        "daily_building", "daily_ranch", "daily_food", "daily_dispatch", "daily_seeds",
         "daily_labor_dispatch", "daily_ranch_dispatch", "gather_flight",
         "ui_minimize_on_start", "food_auto_select",
     ):

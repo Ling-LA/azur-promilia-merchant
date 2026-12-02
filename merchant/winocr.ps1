@@ -1,3 +1,4 @@
+param([switch]$CheckLanguage)
 $ErrorActionPreference = "Stop"
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 [Console]::InputEncoding = $utf8
@@ -16,6 +17,9 @@ function Wait-Operation($operation, [Type]$resultType) {
     $task.GetAwaiter().GetResult()
 }
 $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("zh-Hans"))
+if ($CheckLanguage) {
+    if ($engine) { exit 0 } else { exit 1 }
+}
 while ($null -ne ($path = [Console]::ReadLine())) {
     $stream = $null
     $bitmap = $null

@@ -45,6 +45,7 @@ OPTIONS = {
     "daily_labor_dispatch": "填补劳作派遣",
     "daily_ranch_dispatch": "填补牧场派遣",
     "daily_food": "制作并补充餐桌",
+    "daily_seeds": "耕作小屋自动补种",
 }
 PAGE_OPTIONS = {
     "orders": (
@@ -61,6 +62,7 @@ PAGE_OPTIONS = {
         ("daily_labor_dispatch", "劳作派遣"),
         ("daily_ranch_dispatch", "牧场派遣"),
         ("daily_food", "餐桌补餐"),
+        ("daily_seeds", "小屋补种"),
     ),
 }
 COMMANDS = {
@@ -78,6 +80,7 @@ COMMANDS = {
     "kitchen-day": "制作并补桌",
     "collect-buildings": "收取建筑篮子",
     "collect-ranch": "收取牧场篮子",
+    "fill-seeds": "立即补种",
     "dispatch": "填满奇波派遣",
     "pending": "查看待核对流水",
 }
@@ -124,6 +127,7 @@ class Dashboard:
         self.count = string(cfg.get("gather_nodes", 1))
         self.flight = tk.BooleanVar(root, cfg.get("gather_flight", True))
         self.minimize = tk.BooleanVar(root, cfg.get("ui_minimize_on_start", True))
+        self.background_run = tk.BooleanVar(root, cfg.get("background_run", False))
         self.only = string(cfg.get("sale_only", ""))
         self.auto_food = tk.BooleanVar(
             root, cfg.get("food_auto_select", "food_recipe" not in cfg)
@@ -165,6 +169,7 @@ class Dashboard:
             gather_nodes=self.count,
             gather_flight=self.flight,
             ui_minimize_on_start=self.minimize,
+            background_run=self.background_run,
             sale_only=self.only,
             food_recipe=self.food,
             food_auto_select=self.auto_food,
@@ -226,6 +231,9 @@ class Dashboard:
             self.nav_buttons[key] = btn
         footer = tk.Frame(rail, bg=RAIL)
         footer.grid(row=4, sticky="ew", padx=15, pady=(12, 18))
+        self.launch_button = button(footer, "启动游戏", self.launch_game, kind="rail")
+        self.launch_button.pack(fill="x", pady=(0, 3))
+        button(footer, "选择启动入口…", self.choose_game_entry, kind="rail", compact=True).pack(fill="x", pady=(0, 8))
         tk.Frame(footer, bg=RAIL_ACTIVE, height=1).pack(fill="x", pady=(0, 10))
         label(
             footer,
@@ -547,6 +555,7 @@ class Dashboard:
             foot = tk.Frame(form, bg=WHITE)
             foot.pack(fill="x", pady=(6, 0))
             self.add_action(foot, "pending", "查看待核对流水", compact=True)
+            Switch(foot, "后台运行（隐窗、静音）", self.background_run).pack(side="left", padx=5)
             tk.Checkbutton(
                 foot,
                 text="启动任务时最小化",
@@ -560,12 +569,14 @@ class Dashboard:
         else:
             daily = tk.Frame(form, bg=WHITE)
             daily.pack(fill="x", pady=(0, 4))
-            label(daily, "日常", size=12, color=SECONDARY).pack(
-                side="left", padx=(0, 5)
+            label(daily, "日常", size=12, color=SECONDARY).grid(
+                row=0, column=0, padx=(0, 5)
             )
-            for option, title in PAGE_OPTIONS[key]:
-                Switch(daily, title, self.switches[option]).pack(
-                    side="left", padx=(0, 4)
+            columns = 3 if key == "home" else len(PAGE_OPTIONS[key])
+            for i, (option, title) in enumerate(PAGE_OPTIONS[key]):
+                Switch(daily, title, self.switches[option]).grid(
+                    row=i // columns, column=1 + i % columns,
+                    sticky="ew", padx=(0, 4), pady=1,
                 )
             fields = {
                 "orders": [
@@ -660,7 +671,7 @@ class Dashboard:
                 "market": [("scan", "sell")],
                 "home": [
                     ("cook", "feed", "kitchen-day"),
-                    ("collect-buildings", "collect-ranch", "dispatch"),
+                    ("collect-buildings", "collect-ranch", "dispatch", "fill-seeds"),
                 ],
             }
             for commands in groups[key]:
