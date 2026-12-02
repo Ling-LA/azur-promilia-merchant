@@ -383,6 +383,7 @@ class LocalSibling:
 def local_sibling_after_handoff(field, item, sprite, reached, guard, following):
     """Use the near row group verified before the previous F and a confirmed handoff."""
     from .field import Marker, PickupFeedback, SOURCE_OUTPUTS
+    from .gather_catalogue import catalogue_names
 
     slots = reached.get("same_rows")
     if not slots and reached.get("sibling"):
@@ -417,7 +418,7 @@ def local_sibling_after_handoff(field, item, sprite, reached, guard, following):
         (
             text
             for text in (expected[1], current[1])
-            if text == item or item in SOURCE_OUTPUTS.get(text, ())
+            if text in catalogue_names(item) or item in SOURCE_OUTPUTS.get(text, ())
         ),
         None,
     )

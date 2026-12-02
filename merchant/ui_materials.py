@@ -5,34 +5,9 @@ import sqlite3
 import tkinter as tk
 from tkinter import ttk
 
+from .gather_catalogue import CATALOGUE_MATERIALS, catalogue_names
 from .ui_widgets import GREEN, INK, LINE, MUTED, PAPER, WHITE, button, font, label
 from .vision import ROOT
-
-
-# Names visible in the berry and building-material pages of the game catalogue.
-CATALOGUE_MATERIALS = (
-    "月麻",
-    "硬木",
-    "软木",
-    "红果",
-    "斑红菇",
-    "镜铁矿",
-    "闪硝矿",
-    "清月果",
-    "苦阳果",
-    "桃荔子",
-    "汁石",
-    "赤化汁石",
-    "空铁矿",
-    "坚岩",
-    "云棉",
-    "闪锡矿",
-    "尘石",
-    "苍火黄矿",
-    "焰光石原石",
-    "细碎的星结之辉",
-    "纤维",
-)
 
 
 def material_choices(database=None):
@@ -53,7 +28,8 @@ def material_choices(database=None):
                 ]
         except sqlite3.Error:
             pass
-    return tuple(dict.fromkeys((*CATALOGUE_MATERIALS, *verified)))
+    extra = [name for name in verified if catalogue_names(name).isdisjoint(CATALOGUE_MATERIALS)]
+    return (*CATALOGUE_MATERIALS, *extra)
 
 
 def split_names(value):
@@ -65,10 +41,21 @@ def split_names(value):
 
 
 class ChoiceField(tk.Frame):
-    def __init__(self, parent, target, title, choices, *, require_selection=None):
+    def __init__(
+        self,
+        parent,
+        target,
+        title,
+        choices,
+        *,
+        require_selection=None,
+        annotations=None,
+        hint="",
+    ):
         super().__init__(parent, bg=WHITE)
         self.target, self.title, self.choices = target, title, choices
         self.require_selection = require_selection
+        self.annotations, self.hint = annotations, hint
         self.dialog = None
         self.columnconfigure(0, weight=1)
         self.preview = tk.Entry(
@@ -96,25 +83,53 @@ class ChoiceField(tk.Frame):
             self.dialog.lift()
         else:
             self.dialog = ChoiceDialog(
-                self, self.target, self.title, self.choices(), self.require_selection
+                self,
+                self.target,
+                self.title,
+                self.choices(),
+                self.require_selection,
+                annotations=self.annotations,
+                hint=self.hint,
             )
         return "break"
 
 
 class ChoiceDialog(tk.Toplevel):
-    def __init__(self, parent, target, title, choices, require_selection):
+    def __init__(
+        self,
+        parent,
+        target,
+        title,
+        choices,
+        require_selection,
+        *,
+        annotations=None,
+        hint="",
+    ):
         super().__init__(parent)
         self.target, self.require_selection = target, require_selection
         self.title(title)
         self.transient(parent.winfo_toplevel())
         self.configure(bg=WHITE, padx=12, pady=10)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
         self.selected = split_names(target.get())
         self.options = {}
+        self.annotations = annotations or {}
+        self.visible = []
+        self.query = tk.StringVar(self)
+
+        search = tk.Frame(self, bg=WHITE)
+        search.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        label(search, "筛选名称", size=12, color=MUTED).pack(side="left", padx=(0, 6))
+        self.search = tk.Entry(search, textvariable=self.query, font=font(14), width=10)
+        self.search.pack(side="left", fill="x", expand=True, ipady=3)
+        self.search.bind("<Down>", lambda _: self.move_focus(None, 1))
+        self.search.bind("<Return>", self.commit)
+        self.bind("<Control-f>", lambda _: self.search.focus_set() or "break")
 
         head = tk.Frame(self, bg=WHITE)
-        head.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        head.grid(row=1, column=0, sticky="ew", pady=(0, 6))
         self.count = tk.StringVar(self)
         label(head, textvariable=self.count, size=13, color=MUTED).pack(side="left")
         self.clear = button(head, "清空", lambda: self.mark_all(False), compact=True)
@@ -123,7 +138,7 @@ class ChoiceDialog(tk.Toplevel):
         self.all.pack(side="right", padx=5)
 
         frame = tk.Frame(self, bg=WHITE, highlightbackground=LINE, highlightthickness=1)
-        frame.grid(row=1, column=0, sticky="nsew")
+        frame.grid(row=2, column=0, sticky="nsew")
         self.canvas = tk.Canvas(
             frame, bg=WHITE, bd=0, highlightthickness=0, width=1, height=1
         )
@@ -132,6 +147,8 @@ class ChoiceDialog(tk.Toplevel):
         bar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         self.rows = tk.Frame(self.canvas, bg=WHITE)
+        self.rows.columnconfigure(0, weight=1)
+        self.empty = label(self.rows, "没有匹配的名称", size=13, color=MUTED)
         window = self.canvas.create_window(0, 0, window=self.rows, anchor="nw")
         self.rows.bind(
             "<Configure>",
@@ -145,7 +162,7 @@ class ChoiceDialog(tk.Toplevel):
             self.add_option(name, name in self.selected)
 
         custom = tk.Frame(self, bg=WHITE)
-        custom.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        custom.grid(row=3, column=0, sticky="ew", pady=(8, 0))
         label(custom, "自定义名称", size=12, color=MUTED).pack(side="left", padx=(0, 6))
         self.input = tk.Entry(custom, font=font(14), width=8, relief="solid", bd=1)
         self.input.pack(side="left", expand=True, fill="x", ipady=4)
@@ -153,18 +170,23 @@ class ChoiceDialog(tk.Toplevel):
         button(custom, "添加", self.add_custom, compact=True).pack(
             side="right", padx=(6, 0)
         )
+        if hint:
+            label(self, hint, size=12, color=MUTED).grid(
+                row=4, column=0, sticky="w", pady=(7, 0)
+            )
         foot = tk.Frame(self, bg=WHITE)
-        foot.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        foot.grid(row=5, column=0, sticky="ew", pady=(8, 0))
         self.message = tk.StringVar(self)
         label(foot, textvariable=self.message, size=12, color=MUTED).pack(side="left")
         self.apply = button(foot, "确定", self.commit, kind="primary", compact=True)
         self.apply.pack(side="right")
         button(foot, "取消", self.destroy, compact=True).pack(side="right", padx=5)
         self.bind("<Escape>", lambda _: self.destroy())
-        self.update_count()
+        self.query.trace_add("write", self.filter_options)
+        self.filter_options()
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        width, height = min(408, sw - 32), min(460, sh - 80)
+        width, height = min(436, sw - 32), min(510, sh - 80)
         x = max(0, min(parent.winfo_rootx(), sw - width - 12))
         y = max(0, min(parent.winfo_rooty() + parent.winfo_height(), sh - height - 56))
         self.geometry(f"{width}x{height}+{x}+{y}")
@@ -174,9 +196,10 @@ class ChoiceDialog(tk.Toplevel):
 
     def add_option(self, name, checked):
         var = tk.BooleanVar(self, checked)
+        annotation = self.annotations.get(name)
         box = tk.Checkbutton(
             self.rows,
-            text=name,
+            text=f"{name}（{annotation}）" if annotation else name,
             variable=var,
             command=lambda: self.toggle(name),
             bg=WHITE,
@@ -190,8 +213,8 @@ class ChoiceDialog(tk.Toplevel):
             cursor="hand2",
             highlightcolor=GREEN,
         )
+        box.grid(row=len(self.options), column=0, sticky="ew")
         self.options[name] = var, box
-        box.pack(fill="x")
         box.bind("<FocusIn>", lambda _: self.reveal(box))
         box.bind("<Return>", self.commit)
         for key, delta in (("Up", -1), ("Down", 1)):
@@ -214,13 +237,40 @@ class ChoiceDialog(tk.Toplevel):
             self.canvas.yview_moveto(max(0, pos) / max(1, self.rows.winfo_height()))
 
     def move_focus(self, name, delta):
-        names = list(self.options)
-        index = max(0, min(names.index(name) + delta, len(names) - 1))
-        self.options[names[index]][1].focus_set()
+        if self.visible:
+            index = self.visible.index(name) + delta if name in self.visible else 0
+            name = self.visible[max(0, min(index, len(self.visible) - 1))]
+            self.options[name][1].focus_set()
         return "break"
 
+    def filter_options(self, *_):
+        query = self.query.get().strip().casefold()
+        self.visible = []
+        for name, (_, box) in self.options.items():
+            if (
+                query in name.casefold()
+                or query in self.annotations.get(name, "").casefold()
+            ):
+                self.visible.append(name)
+                box.grid()
+            else:
+                box.grid_remove()
+        if self.visible:
+            self.empty.grid_remove()
+        else:
+            self.empty.grid(row=0, column=0, sticky="w", padx=6, pady=8)
+        state = "normal" if self.visible else "disabled"
+        self.all.configure(text="全选匹配项" if query else "全选", state=state)
+        self.clear.configure(text="取消匹配项" if query else "清空", state=state)
+        self.canvas.yview_moveto(0)
+        self.message.set("")
+        self.update_count()
+
     def update_count(self):
-        self.count.set(f"已选 {len(self.selected)} 项")
+        count = f"已选 {len(self.selected)} 项"
+        if self.query.get().strip():
+            count += f" · 匹配 {len(self.visible)} 项"
+        self.count.set(count)
         if (
             not self.selected
             and self.require_selection
@@ -237,24 +287,27 @@ class ChoiceDialog(tk.Toplevel):
         self.update_count()
 
     def mark_all(self, enabled):
-        self.selected = (
-            list(dict.fromkeys((*self.selected, *self.options))) if enabled else []
-        )
-        for var, _ in self.options.values():
-            var.set(enabled)
+        if enabled:
+            self.selected = list(dict.fromkeys((*self.selected, *self.visible)))
+        else:
+            removed = set(self.visible)
+            self.selected = [name for name in self.selected if name not in removed]
+        for name in self.visible:
+            self.options[name][0].set(enabled)
         self.message.set("")
         self.update_count()
 
     def add_custom(self, _event=None):
-        for name in split_names(self.input.get()):
+        names = split_names(self.input.get())
+        for name in names:
             if name not in self.options:
                 self.add_option(name, True)
             self.options[name][0].set(True)
             if name not in self.selected:
                 self.selected.append(name)
         self.input.delete(0, "end")
-        self.message.set("")
-        self.update_count()
+        if names:
+            self.filter_options()
         return "break"
 
     def commit(self, _event=None):

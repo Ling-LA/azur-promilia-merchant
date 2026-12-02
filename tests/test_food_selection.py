@@ -58,7 +58,8 @@ class CookingSelection(unittest.TestCase):
             self.assertLess(abs(y - 466), 10)
         self.assertIn("清爽沙拉", cards)
         self.assertIn("卷卷蛋饼", cards)
-        self.assertEqual(set(cards), set(KNOWN_FOOD_RECIPES))
+        self.assertEqual(len(cards), 20)
+        self.assertTrue(set(cards).issubset(KNOWN_FOOD_RECIPES))
         self.assertLess(abs(cards["璐璐卡爱心药膳(改)"][1] - 1089), 8)
         self.home.ocr = ocr
         self.home.fac = Facility(None, self.home.nav.r, None)

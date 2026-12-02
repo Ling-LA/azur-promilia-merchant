@@ -114,6 +114,7 @@ class SatietyTarget(unittest.TestCase):
             with self.subTest(available=available, maximum=maximum, needed=needed):
                 home = Home(Mock())
                 home.recipe = Mock(return_value=("kitchen", "普通惊奇爆谷", 0))
+                home.check_cook_control = Mock()
                 home.fac.ready.side_effect = [None, 0]
                 home.fac.active.return_value = False
                 home.ocr.fields.return_value = {"value": "奇波饱腹值+16"}

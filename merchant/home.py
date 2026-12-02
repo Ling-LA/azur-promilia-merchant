@@ -11,7 +11,7 @@ from PIL import Image
 
 from . import task_events
 from .facility import Unavailable
-from .food_recipes import configured_recipes, recipe_card_name, recipe_name
+from .food_recipes import SHOP_ONLY_FOOD_RECIPES, configured_recipes, recipe_card_name, recipe_name
 from .navigation import HOME_RECEIPTS, SceneUnavailable, edges
 from .pantry_digits import pantry_digits
 from .strategy import dispatch_sites
@@ -448,7 +448,8 @@ class Home:
             previous = small
             self.g.scroll(1220, 803, -3)
             self.g.sleep(0.5)
-        raise Unavailable(f"全部食谱中无法核对 {name}")
+        hint = "；图鉴标注此菜在料理铺制作" if name in SHOP_ONLY_FOOD_RECIPES else ""
+        raise Unavailable(f"烹饪锅「全部」页未能核对 {name} 的详情和库存{hint}")
 
     def units(self, frame):
         mask = np.uint8(
@@ -686,10 +687,28 @@ class Home:
             claimed = True
         return f, before, claimed
 
+    def check_cook_control(self, frame, selected):
+        # A locked catalogue card can still be opened, named and have stock.
+        # The active production button has a dark background and this caption.
+        button = (1960, 1167, 2245, 1240)
+        label = self.ocr.fields(frame, {"action": (button, False)})["action"]
+        background = np.asarray(frame.crop((1960, 1187, 2220, 1213)).convert("L"))
+        if label != "开始生产" or np.mean(background < 90) < 0.55:
+            detail = label if label and label != "开始生产" else "开始生产按钮未启用或无法识别"
+            name = recipe_name(selected)
+            hint = "；图鉴标注此菜在料理铺制作" if name in SHOP_ONLY_FOOD_RECIPES else ""
+            raise Unavailable(f"{name} 在当前烹饪锅不可制作：{detail}{hint}")
+
     def food_preview(self, f, selected, before):
         # Ingredient denominators reflect the current preview quantity.
         self.nav.click(1700, 1085)
-        f, units = self.kitchen_quantity(selected, before)
+        try:
+            f, units = self.kitchen_quantity(selected, before)
+        except SceneUnavailable:
+            # Locked recipes can omit the quantity controls altogether.
+            # If the action is available, keep the original scene error.
+            self.check_cook_control(f, selected)
+            raise
         if units != 1:
             raise SceneUnavailable("烹饪锅未切到一份，无法核算食材")
         raw = self.ocr.fields(f, {"value": ((1674, 764, 2210, 838), False)})["value"]
@@ -697,7 +716,10 @@ class Home:
         if not effect or int(effect[1]) == 0:
             raise Unavailable(f"无法核对 {selected} 的奇波饱腹值")
         req = self.fac.materials(f)
-        return f, int(effect[1]), min(have // each for _, (have, each) in req)
+        portions = min(have // each for _, (have, each) in req)
+        if portions:
+            self.check_cook_control(f, selected)
+        return f, int(effect[1]), portions
 
     def cooking_candidates(self, names):
         """Visit the visible cards once, yielding only verified kitchen selections."""
@@ -844,6 +866,7 @@ class Home:
                 f, units = self.kitchen_quantity(selected, before)
         if units != amount or amount <= 0:
             raise SceneUnavailable("烹饪份数或食谱发生变化")
+        self.check_cook_control(f, selected)
         task_events.step("开始烹饪", f"{selected} × {amount}")
         self.fac.do(
             "cook",

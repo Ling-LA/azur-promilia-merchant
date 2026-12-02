@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .gather_catalogue import catalogue_names
 from .ocr import OCRUnavailable
 
 
@@ -85,7 +86,8 @@ class DropObserver:
 
     def __init__(self, item, ocr):
         self.ocr = ocr
-        self.pattern = re.compile(re.escape(item) + r"[×xX]([1-9][0-9]{0,4}|[lI])")
+        names = "|".join(re.escape(name) for name in sorted(catalogue_names(item)))
+        self.pattern = re.compile(r"(?:" + names + r")[×xX]([1-9][0-9]{0,4}|[lI])")
         self.armed = False
         self.baseline_ink = None
         self.baseline_units = 0

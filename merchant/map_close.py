@@ -30,7 +30,13 @@ def map_close_button(frame):
         glyphs = cv2.Canny(np.asarray(frame.crop(box).convert("L")), 60, 140)
         if cv2.matchTemplate(glyphs, label, cv2.TM_CCORR_NORMED).max() < minimum:
             return None
-    # The map, menu and daily-gift screens share this four-petal close button.
+    if row_starts(frame):
+        return None
+    return top_right_close_button(frame)
+
+
+def top_right_close_button(frame):
+    """Locate the shared four-petal X on a normalized, independently identified page."""
     x, y, right, bottom = GIFT_BOXES["gift_close"]
     margin = 6
     region = frame.crop((x - margin, y - margin, right + margin, bottom + margin))
@@ -45,6 +51,6 @@ def map_close_button(frame):
         return None
     cx, cy = GIFT_CLOSE[0] + left - margin, GIFT_CLOSE[1] + top - margin
     centre = np.asarray(frame.crop((cx - 25, cy - 25, cx + 26, cy + 26)).convert("RGB"))
-    if (centre.min(axis=2) > 208).mean() < 0.095 or row_starts(frame):
+    if (centre.min(axis=2) > 208).mean() < 0.095:
         return None
     return cx, cy

@@ -13,6 +13,7 @@ import numpy as np
 from PIL import Image
 
 from . import task_events
+from .gather_catalogue import catalogue_names, catalogue_tabs
 from .combat import CombatEncounter, CombatHUD
 from .daily_gift import daily_gift_open
 from .field_distance import one_metre_label
@@ -454,10 +455,11 @@ def hardwood_source(frame, name=None, dy=0):
 
 
 SOURCE_OUTPUTS = {
-    "派派树": {"硬木"},
+    "派派树": {"硬木", "普通派派"},
     "秋橡树": {"硬木"},
     "欣叶树": {"硬木", "软木"},
 }
+TREE_PRODUCTS = frozenset().union(*SOURCE_OUTPUTS.values())
 
 
 def nonwood_shrub(item, row):
@@ -697,11 +699,16 @@ class Field:
         return state
 
     def select(self, item):
+        names = catalogue_names(item)
+
+        def matches_detail(state):
+            return state["name"] in names or state.get("clean_name") in names
+
         f = self.nav.go("catalog")
         self.g.sleep(0.4)
         f, _ = self.nav.wait({"catalog"})
         state = self.detail(f)
-        if item in {state["name"], state.get("clean_name")}:
+        if matches_detail(state):
             return f, state
 
         def visible(frame):
@@ -716,7 +723,7 @@ class Field:
         def select_visible(rows):
             nonlocal seen_target
             for _ in range(3):
-                entry = next((xy for label, xy in rows if label == item), None)
+                entry = next((xy for label, xy in rows if label in names), None)
                 if not entry:
                     break
                 seen_target = True
@@ -724,7 +731,7 @@ class Field:
                 self.g.sleep(0.45)
                 frame, _ = self.nav.wait({"catalog"})
                 state = self.detail(frame)
-                if item in {state["name"], state.get("clean_name")}:
+                if matches_detail(state):
                     return frame, state
                 self.log(
                     f"图鉴点击 {item} 后读到 {state['name']}，重新定位", flush=True
@@ -735,18 +742,14 @@ class Field:
         selected = select_visible(visible(f))
         if selected:
             return selected
-        # Construction materials are the most common order inputs. Reenter each
-        # category and unwind the list to its beginning before looking for a row.
+        # Start with the expected category, then search the other tabs for
+        # custom entries or a catalogue reorganized by a game update.
         complete_tabs = set()
-        for tab_y in (
-            (477, 610, 746, 880, 1015)
-            if item in {"红果", "清月果", "苦阳果", "桃荔子", "斑红菇", "汁石"}
-            else (1015, 477, 610, 746, 880)
-        ):
+        for tab_y in catalogue_tabs(names):
             self.nav.click(500, tab_y)
             f, _ = self.nav.wait({"catalog"})
             state = self.detail(f)
-            if item in {state["name"], state.get("clean_name")}:
+            if matches_detail(state):
                 return f, state
             selected = select_visible(visible(f))
             if selected:
@@ -762,19 +765,19 @@ class Field:
                 selected = select_visible(rows)
                 if selected:
                     return selected
-                names = [
+                page_rows = [
                     (s, xy[1] // 8)
                     for s, xy in rows
                     if re.fullmatch(r"[\u4e00-\u9fff]{2,14}", s)
                 ]
-                readable = readable and bool(names)
+                readable = readable and bool(page_rows)
                 if first_page is None:
-                    first_page = frozenset(s for s, _ in names)
-                if names == previous:
+                    first_page = frozenset(s for s, _ in page_rows)
+                if page_rows == previous:
                     if readable:
                         complete_tabs.add(first_page)
                     break
-                previous = names
+                previous = page_rows
                 self.g.scroll(1030, 772, -4)
                 self.g.sleep(0.45)
         if len(complete_tabs) == 5 and not seen_target:
@@ -1117,11 +1120,12 @@ class Field:
             return False
         box = (1601, 735 + dy, 1910, 783 + dy)
         name = self.r.ocr.fields(frame, {"item": (box, False)})["item"]
-        if name == item:
+        names = catalogue_names(item)
+        if name in names:
             return True
         if (
             near
-            and item in {"硬木", "软木"}
+            and item in TREE_PRODUCTS
             and item in SOURCE_OUTPUTS.get(hardwood_source(frame, name, dy), ())
         ):
             return True
@@ -1147,7 +1151,7 @@ class Field:
         # Secondary OCR is restricted to the actual selected caption. Other
         # rows can show the same material or a different nearby interaction.
         return any(
-            label.strip("·[]【】") == item for label, _ in self.nav.labels(frame, box)
+            label.strip("·[]【】") in names for label, _ in self.nav.labels(frame, box)
         )
 
     def select_prompt(self, frame, item, near=False, *, expected=None):
@@ -1180,8 +1184,9 @@ class Field:
                 if not self.row_rejected(item, frame, i * 72)
                 and not (ranked and self.same_resource_row(frame, selected, dy=i * 72))
             }
-        index = next((i for i, name in rows.items() if name == item), None)
-        if index is None and near and item in {"硬木", "软木"}:
+        names = catalogue_names(item)
+        index = next((i for i, name in rows.items() if name in names), None)
+        if index is None and near and item in TREE_PRODUCTS:
             index = next(
                 (
                     i
@@ -3446,8 +3451,8 @@ class Field:
             },
         )
         return sum(
-            name == item
-            or (item == "硬木" and bool(hardwood_source(frame, name, i * 72)))
+            name in catalogue_names(item)
+            or (item in TREE_PRODUCTS and item in SOURCE_OUTPUTS.get(hardwood_source(frame, name, i * 72), ()))
             for i, name in rows.items()
         )
 
@@ -3508,7 +3513,7 @@ class Field:
             or previous.metres != marker.metres
             or marker.metres not in (0, 1)
             or marker.metres >= origin.metres
-            or expected[1] != item
+            or expected[1] not in catalogue_names(item)
             and item not in SOURCE_OUTPUTS.get(expected[1], ())
             or not isinstance(previous_frame, Image.Image)
             or not isinstance(frame, Image.Image)
@@ -3622,7 +3627,7 @@ class Field:
                         and "marker" in evidence
                         and row
                         and self.same_resource_row(guard, expected, observed=row)
-                        and (row[1] == item or item in SOURCE_OUTPUTS.get(row[1], ()))
+                        and (row[1] in catalogue_names(item) or item in SOURCE_OUTPUTS.get(row[1], ()))
                     ):
                         new_rank = PickupIntent(
                             self.prompt_key_offset(guard), current_slots, row, origin
@@ -3650,7 +3655,7 @@ class Field:
                     and expected
                     and row
                     and tuple(expected) == row
-                    and (row[1] == item or item in SOURCE_OUTPUTS.get(row[1], ()))
+                    and (row[1] in catalogue_names(item) or item in SOURCE_OUTPUTS.get(row[1], ()))
                     and same_close_marker(origin, reached.get("candidate_marker"))
                     and isinstance(marker, Marker)
                     and marker.metres in (0, 1, 2, 3)
@@ -3972,7 +3977,7 @@ class Field:
                 continue
             if self.prompt(frame, item, generic):
                 row = self.candidate_pick(frame, item, near=True)
-                if row and (generic or row[1] == item):
+                if row and (generic or row[1] in catalogue_names(item)):
                     break
             if (
                 attempt < 5

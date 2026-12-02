@@ -8,7 +8,7 @@ import numpy as np
 from .vision import ASSETS
 from .daily_gift import GIFT_CLOSE, daily_gift_open, daily_gift_page
 from .friend_profile import friend_panel_state, friend_profile_open
-from .map_close import map_close_button
+from .map_close import map_close_button, top_right_close_button
 from .map_place import map_place_panel
 from .map_overlap import overlap_rows
 from .waypoint import waypoint_details
@@ -389,16 +389,22 @@ class Navigation:
                 return frame
         raise SceneUnavailable("地图已打开，玩家与追踪图层仍在过渡")
 
-    def leave_map(self):
+    def leave_map_layer(self, layer):
+        title, close_button = {
+            "map": ("冒险地图", map_close_button),
+            "catalog": ("采集图鉴", top_right_close_button),
+        }[layer]
         self.press("ESC")
         previous = None
         consecutive = 0
-        for _ in range(10):
+        # The catalogue can reopen while a waypoint transition is settling.
+        # Allow its original six-second observation window across loading frames.
+        for _ in range(38 if layer == "catalog" else 10):
             frame = self.g.frame()
             scene = self.scene(frame)
-            if scene not in {"map", "unknown"}:
+            if scene not in {layer, "unknown"}:
                 return frame, scene
-            point = map_close_button(frame) if scene == "map" else None
+            point = close_button(frame) if scene == layer else None
             if point is None:
                 consecutive = 0
             elif (
@@ -415,14 +421,14 @@ class Navigation:
                 break
             self.g.sleep(0.16)
         else:
-            raise SceneUnavailable("退出冒险地图后未能连续确认自由地图及其关闭按钮")
-        for _ in range(14):
+            raise SceneUnavailable(f"退出{title}后未能连续确认原界面及其关闭按钮")
+        for _ in range(38 if layer == "catalog" else 14):
             self.g.sleep(0.16)
             frame = self.g.frame()
             scene = self.scene(frame)
-            if scene not in {"map", "unknown"}:
+            if scene not in {layer, "unknown"}:
                 return frame, scene
-        raise SceneUnavailable("已点一次冒险地图关闭按钮，尚未看到关闭后的界面")
+        raise SceneUnavailable(f"已点一次{title}关闭按钮，尚未看到关闭后的界面")
 
     def leave_recipe(self, frame, depth):
         """Close one recipe layer. A parent can itself be a production page."""
@@ -613,6 +619,7 @@ class Navigation:
                 self.wait(
                     {
                         "map",
+                        "catalog",
                         "map_overlap",
                         "map_pin_editor",
                         "map_place_details",
@@ -673,11 +680,16 @@ class Navigation:
             elif current == "map" and dest == "catalog":
                 self.click(2467, 955)
                 self.wait({"catalog"})
-            elif current == "map":
-                after, reached = self.leave_map()
-                if reached == dest:
+            elif current in {"map", "catalog"}:
+                after, reached = self.leave_map_layer(current)
+                if reached == dest and reached != "map":
                     return after
-                if reached in {
+                if reached == "world" and dest == "map":
+                    # M can restore the catalogue directly after a waypoint.
+                    # Reopen from the HUD once. Repeated catalogue visits stop.
+                    visited.discard("world")
+                if current == "map" and reached in {
+                    "catalog",
                     "map_overlap",
                     "waypoint_details",
                     "resource_details",
@@ -721,7 +733,6 @@ class Navigation:
                 "farm_tab",
                 "orders",
                 "market",
-                "catalog",
                 "menu",
             }:
                 if current == "details":

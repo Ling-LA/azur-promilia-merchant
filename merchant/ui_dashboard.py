@@ -2,7 +2,7 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk
 
-from .food_recipes import KNOWN_FOOD_RECIPES
+from .food_recipes import KNOWN_FOOD_RECIPES, SHOP_ONLY_FOOD_RECIPES
 from .ui_materials import ChoiceField, material_choices
 from .ui_widgets import (
     BANNER,
@@ -627,6 +627,10 @@ class Dashboard:
                             "选择烹饪食谱",
                             lambda: KNOWN_FOOD_RECIPES,
                             require_selection=lambda: not self.auto_food.get(),
+                            annotations={
+                                name: "料理铺" for name in SHOP_ONLY_FOOD_RECIPES
+                            },
+                            hint="自动制作以当前烹饪锅可用食谱为准。",
                         )
                     picker.pack(fill="x", pady=(3, 0))
                     caption.configure(cursor="hand2")
