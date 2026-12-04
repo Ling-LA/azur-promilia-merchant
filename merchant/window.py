@@ -286,6 +286,42 @@ class Game:
         self.check()
         send(Mouse(0, 0, ticks * 120, 0x800))
 
+    def edit_quantity(self, value=None):
+        """Select the current text or write positive decimal digits to the bound game."""
+        if value is not None and (type(value) is not int or value < 1):
+            raise ValueError("制作份数必须为正整数")
+        hwnd = self.hwnd
+
+        def message(kind, key, flags=1, *, release=False):
+            if not release:
+                self.check_stop()
+                if self.hwnd != hwnd or not self.foreground():
+                    raise FocusLost("输入制作份数时游戏已失去焦点")
+            result = ct.c_size_t()
+            if not user32.SendMessageTimeoutW(
+                wt.HWND(hwnd), kind, wt.WPARAM(key), wt.LPARAM(flags),
+                0x0003, 500, ct.byref(result),
+            ):
+                raise Stopped("游戏没有接收数量框输入，请核实当前工坊")
+
+        if value is not None:
+            for char in str(value):
+                message(0x0102, ord(char))  # WM_CHAR, addressed to this window only
+            return
+
+        ctrl, a = 0x11, ord("A")
+        ctrl_flags = 1 | (user32.MapVirtualKeyW(ctrl, 0) << 16)
+        a_flags = 1 | (user32.MapVirtualKeyW(a, 0) << 16)
+        try:
+            message(0x0100, ctrl, ctrl_flags)
+            try:
+                message(0x0100, a, a_flags)
+                message(0x0102, 1, a_flags)  # Ctrl+A's translated character
+            finally:
+                message(0x0101, a, a_flags | 0xC0000000, release=True)
+        finally:
+            message(0x0101, ctrl, ctrl_flags | 0xC0000000, release=True)
+
     def turn(self, dx, dy=0):
         """Rotate the camera with ordinary relative mouse movement."""
         self.check()

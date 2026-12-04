@@ -4,7 +4,7 @@ from collections import Counter
 
 import numpy as np
 import cv2
-from PIL import Image
+from PIL import Image, ImageOps
 
 from . import task_events
 from .navigation import COLLECTION_RECEIPTS
@@ -150,6 +150,8 @@ class Facility:
         self.before_action = before_action
         self.order_recipes = {}
         self.order_card = None
+        self.stay_for_order_queue = None
+        self.workshop_titles = {}
         self.queue_icons = None
         self.recipe_unit_costs = {}
         self.field_items = set()
@@ -367,51 +369,106 @@ class Facility:
             match = re.search(r"[量里][：:]?([0-9]+)$", raw)
             if match:
                 stock = numeric(match[1])
-        if not txt["name"]:
-            txt["name"] = self.values(frame, {"name": ((1678, 272, 2030, 330), False)})[
-                "name"
-            ]
-        return txt["name"], stock, self.batch_units(frame)
+        from .sale_categories import SALE_CATALOGUE
+        name = txt["name"]
+        if name not in SALE_CATALOGUE:
+            # A short label can disappear when the OCR sheet scales it down.
+            # Preserve the glyph detail, compare two contrast treatments, and
+            # reuse an exact title image across quantity or countdown updates.
+            title = frame.crop((1678, 272, 2030, 330)).convert("L")
+            key = title.tobytes()
+            if key not in self.workshop_titles:
+                labels = []
+                for view in (ImageOps.autocontrast(title), title.point(lambda p: 255 if p > 135 else 0)):
+                    enlarged = view.resize((2 * view.width, 2 * view.height), Image.Resampling.LANCZOS)
+                    words = self.reader.ocr.words(ImageOps.expand(enlarged, border=(17, 14), fill=255))
+                    labels.append("".join(w[0] for w in sorted(words, key=lambda w: w[1])).replace(" ", ""))
+                if labels[0] == labels[1] and re.fullmatch(r"[\u3400-\u9fff·]{2,14}", labels[0]):
+                    if len(self.workshop_titles) >= 64:
+                        self.workshop_titles.clear()
+                    self.workshop_titles[key] = labels[0]
+            name = self.workshop_titles.get(key, name)
+            if not name:
+                name = self.values(frame, {"name": ((1678, 272, 2030, 330), False)})["name"]
+        return name, stock, self.batch_units(frame)
+
+    @staticmethod
+    def quantity_has_focus(before, after, units):
+        # A Unity input field draws a caret or a selection directly around its digits.
+        box = (1899, 1082, 2013, 1137)
+        reference = np.asarray(before.crop(box).convert("RGB"), dtype=np.int16)
+        focused = np.asarray(after.crop(box).convert("RGB"), dtype=np.int16)
+        changed = np.uint8(np.max(np.abs(focused - reference), axis=2) >= 30)
+        parts = cv2.connectedComponentsWithStats(changed)[2][1:]
+        digits = len(str(units))
+        for x, y, w, h, area in parts:
+            if not (14 <= h <= 40 and abs(y + h / 2 - 27) <= 7 and area >= 0.6 * w * h):
+                continue
+            offset = abs(x + w / 2 - 57)
+            if (w <= 4 and offset <= digits * 9 + 10) or (
+                7 * digits <= w <= 23 * digits + 8 and offset <= 9
+            ):
+                return True
+        return False
 
     def select_batches(self, name, stock, target, current, *, at_max=False, stay=False):
-        # The quantity buttons only edit the preview. A craft can start only
-        # after the same product, stock and target have been read on two frames.
-        for attempt in range(3):
-            if current != target:
-                if target == 1 or current is None or current - target > target:
-                    self.click(1700, 1109)  # MIN
-                elif at_max and attempt == 0 and current < target and target > 2:
-                    self.click(2215, 1109)  # MAX
-                else:
-                    x = 2160 if current < target else 1755
-                    for _ in range(abs(target - current)):
-                        self.game.click(x, 1109)
-                        self.game.sleep(0.13)
-                    self.game.sleep(0.3)
+        def read():
+            self.game.sleep(0.15)
+            frame = self.game.frame()
+            if self.scene(frame) != "production":
+                frame.save(ROOT / "data" / "last_batch.png")
+                raise Stopped("调整制作数量时工坊已切换")
+            return frame, self.product(frame)
+
+        def read_pair():
             previous = None
             for _ in range(5):
-                self.game.sleep(0.2)
-                frame = self.game.frame()
-                if self.scene(frame) != "production":
-                    raise Stopped("调整制作数量时工坊已切换")
-                observed = self.product(frame)
-                if (
-                    observed == previous
-                    and observed[:2] == (name, stock)
-                    and observed[2] is not None
-                ):
-                    current = observed[2]
-                    if current == target:
-                        return frame
-                    break
+                frame, observed = read()
+                if observed == previous and observed[:2] == (name, stock) and observed[2] is not None:
+                    return frame, observed[2]
                 previous = observed
-            else:
-                break
+            return frame, None
+
+        if type(target) is not int or target < 1:
+            raise ValueError("制作份数必须为正整数")
+        frame, current = read_pair()
+        if current == target:
+            return frame
+        reason = "未读到同一配方的稳定份数"
+        if current is not None:
+            task_events.step("填写制作份数", f"{name} · {current} → {target}")
+            before = frame
+            self.game.click(1956, 1109)
+            self.game.sleep(0.15)
+            frame, observed = read()
+            if observed[:2] != (name, stock):
+                raise Stopped("选中数量框时工坊配方或库存已变化")
+            self.game.edit_quantity()  # Ctrl+A, addressed only to the game window.
+            reason = "未能确认数量框的光标或选区"
+            for _ in range(5):
+                frame, observed = read()
+                if observed[:2] != (name, stock):
+                    raise Stopped("编辑数量时工坊配方或库存已变化")
+                if self.quantity_has_focus(before, frame, current):
+                    self.game.edit_quantity(target)
+                    self.game.sleep(0.2)
+                    frame, observed = read()
+                    if observed[:2] != (name, stock):
+                        raise Stopped("输入数量后工坊配方或库存已变化")
+                    # The recipe description ends above this blank area. Clicking here
+                    # ends the edit without submitting the production button below.
+                    self.click(1956, 1050)
+                    frame, current = read_pair()
+                    if current == target:
+                        task_events.step("核对制作份数", f"{name} · 连续两次读取 {target} 份")
+                        return frame
+                    reason = f"输入后双帧回读为 {current}"
+                    break
         frame.save(ROOT / "data" / "last_batch.png")
         if not stay:
             self.back()
         raise Unavailable(
-            f"生产批量与计划不符，计划 {(name, stock, target)}，读取 {observed}"
+            f"{name} 计划制作 {target} 份，{reason}，本次未开始制作"
         )
 
     def ratio_text(self, frame, xy, threshold):
@@ -625,6 +682,17 @@ class Facility:
                 # still unsafe for a collection or a second production run.
                 name = item if name is None else None
             slots.append((state, name))
+        fields = {}
+        for i, (state, name) in enumerate(slots):
+            if state == "occupied" and name is None:
+                dx, dy = 4 * i, (i - 1) * 131
+                fields[i, 0] = ((370 + dx, 888 + dy, 566 + dx, 959 + dy), True)
+                fields[i, 1] = ((386 + dx, 896 + dy, 540 + dx, 952 + dy), True)
+        if fields:
+            labels = self.values(frame, fields)
+            for i, variant in fields:
+                if variant == 0 and labels.get((i, 0)) == labels.get((i, 1)) == "空闲中":
+                    slots[i] = ("empty", None)
         return tuple(slots)
 
     def new_queue_slot(self, frame, before, slot, item, batches):
@@ -1040,6 +1108,7 @@ class Facility:
         check_day=None,
         log=print,
         source=None,
+        absolute_target=None,
     ):
         from .recipe_navigation import WorkshopRecipe
 
@@ -1059,6 +1128,8 @@ class Facility:
             return ratio[0]
 
         def harvest(source, have, target):
+            if have >= target:
+                return dict(item=source.item, before=have, after=have, target=target)
             if not gather:
                 raise Unavailable(f"{source.item} 需要野外采集，自动采集未开启")
             source.missing = target - have
@@ -1176,6 +1247,8 @@ class Facility:
                     exhausted()
                 except FieldSource as source:
                     return full_receipt(harvest(source, have, target))
+                if have >= target:
+                    return dict(item=item, before=initial, after=have, target=target)
                 if item in parents or len(parents) >= 8:
                     raise Unavailable(f"{item} 配方来源循环或层数过深")
                 info = self.last_source_detail
@@ -1252,7 +1325,38 @@ class Facility:
             initial = None
             parent = None
             waiting_since = None
+            next_report = 0.0
+            unknown_since = None
             missed_ready = 0
+
+            def wait_for_queue(frame, queue, *, unidentified=False):
+                nonlocal waiting_since, next_report, unknown_since
+                if self.stay_for_order_queue is None or not self.stay_for_order_queue():
+                    raise queue
+                if self.ledger.pending():
+                    raise Stopped("工坊操作尚有未决流水，需先核对")
+                now = time.monotonic()
+                if waiting_since is None:
+                    waiting_since = now
+                if now - waiting_since >= 3600:
+                    raise Unavailable(f"{item} 的工坊队列一小时仍未完成")
+                if unidentified and queue.seconds is None:
+                    if unknown_since is None:
+                        unknown_since = now
+                    elif now - unknown_since >= 15:
+                        path = self.ledger.base / "last_workshop_queue.png"
+                        frame.save(path)
+                        raise Unavailable(f"{queue}；持续复核仍无可识别的货品、倒计时或领取状态，已保存 {path.name}")
+                else:
+                    unknown_since = None
+                if now >= next_report:
+                    from .recipe_navigation import TITLE
+                    title = self.values(frame, {"station": TITLE})["station"] or "当前工坊"
+                    timing = f"可见倒计时 {queue.seconds} 秒" if queue.seconds is not None else "正在复核槽位状态"
+                    task_events.step("在工坊等待领取", f"{title} · {item} · {queue}；{timing}", state="等待中")
+                    next_report = now + 12
+                self.game.sleep(min(4, max(0.5, queue.seconds or 1)))
+
             while True:
                 check()
                 frame, stock, units = self.current_recipe(item)
@@ -1281,7 +1385,9 @@ class Facility:
                     slot = next((i for i, value in enumerate(slots) if value == ("ready", item)), None)
                     conflict = self.queue_conflict(item, slots)
                     if slot is None and conflict:
-                        raise WorkshopQueued(item, self.queue_seconds(frame), reason=conflict)
+                        wait_for_queue(frame, WorkshopQueued(item, self.queue_seconds(frame), reason=conflict),
+                                       unidentified=any(s != "empty" and n is None for s, n in slots))
+                        continue
                 else:
                     slot = self.ready(frame)
                 if slot is not None:
@@ -1345,12 +1451,18 @@ class Facility:
                     frame = self.select_batches(item, stock, 1, 1, stay=True)
                 check()
                 meta = {"item": item, "batches": batches, "stock_before": stock}
-                if self.order_card is not None:
+                if self.order_card is not None or absolute_target is not None:
                     slots = self.order_slots(frame, item)
                     free = next((i for i, (state, _) in enumerate(slots) if state == "empty"), None)
                     conflict = self.queue_conflict(item, slots)
                     if free is None or conflict:
-                        raise WorkshopQueued(item, self.queue_seconds(frame), reason=conflict or "工坊四格已满")
+                        if self.order_card is None:
+                            self.game.sleep(1)
+                            continue
+                        wait_for_queue(frame, WorkshopQueued(item, self.queue_seconds(frame),
+                                                            reason=conflict or "工坊四格已满"),
+                                       unidentified=any(s != "empty" and n is None for s, n in slots))
+                        continue
                     if any(state != "empty" for state, _ in slots):
                         frame, bulk = self.confirmed_materials(item, stock, batches, frame)
                         expected_costs = [(xy, cost * batches) for xy, (_, cost) in ratios]
@@ -1359,7 +1471,8 @@ class Facility:
                             raise WorkshopQueued(item, 1, reason=f"{item} 的本批可用原料已变化，重新检查缺口")
                         if self.order_slots(frame, item) != slots:
                             raise WorkshopQueued(item, 1, reason="工坊槽位发生变化，返回看板后复核")
-                    meta["order_card"] = self.order_card
+                    if self.order_card is not None:
+                        meta["order_card"] = self.order_card
                     meta["queue_slot"] = free
                     meta["prior_queue"] = slots
                     confirmed = 0
@@ -1381,13 +1494,17 @@ class Facility:
                         self.queue_icons.learn(item, queued_frame, free)
                     ready_now = queued_frame is not None and self.match(queued_frame, "ready", free * 131, 24)
                     delay = 0 if ready_now else self.queue_seconds(queued_frame)
-                    raise WorkshopQueued(item, delay, started=True,
-                                         reason=f"工坊第 {free + 1} 格已排产 {item} × {batches}")
+                    queued = WorkshopQueued(item, delay, started=True,
+                                            reason=f"工坊第 {free + 1} 格已排产 {item} × {batches}")
+                    wait_for_queue(queued_frame if queued_frame is not None else frame, queued)
+                    continue
                 log(f"{item} 已排产 {batches} 份，留在工坊等待。", flush=True)
 
         check()
         item, have = need["item"], need["have"]
         target = min(need["want"], have + limit) if limit is not None else need["want"]
+        if absolute_target is not None and ingredient is None:
+            target = absolute_target(target)
         if source is not None:
             if ingredient is not None or limit is not None:
                 raise ValueError("接续订单只接受成品绝对库存目标")
@@ -1425,6 +1542,8 @@ class Facility:
                 raise Unavailable("配方没有这一项原料")
             xy, (have, _) = inputs[ingredient - 1]
             target = have + limit
+            if absolute_target is not None:
+                target = absolute_target(target)
             parent = WorkshopRecipe.capture(self, frame, item)
             return visit(xy, None, have, target, (item,), parent)
         if have >= target:

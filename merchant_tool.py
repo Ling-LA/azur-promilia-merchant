@@ -69,6 +69,12 @@ def wait_for_daily_check(game, when):
         time.sleep(0.2)
 
 
+def wait_after_focus_loss(game):
+    step("等待游戏回到前台", "操作已暂停，切回游戏会核对流水并继续，F8 可停止", state="等待中")
+    wait_for_daily_check(game, datetime.now(GAME_ZONE))
+    step("恢复前台任务", "游戏已回到前台，重新核对当前画面和已有流水")
+
+
 def gather_with_focus_recovery(runner, field, item, count, stop_at, flight):
     first_receipt = runner.db.last_action_id()
     resumed = False
@@ -143,6 +149,7 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
     order_due = None
     market_due = None
     resume_orders = False
+    interrupted_budget = None
     food_cfg = cfg
     enabled = []
     if (
@@ -187,6 +194,10 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
                     report = home.maintain(food_cfg)
                     show(report)
                     complete = not report.get("retry")
+            except FocusLost:
+                if not watch:
+                    home_due[stage] = datetime.now(GAME_ZONE)
+                raise
             except (SceneUnavailable, OCRUnavailable) as error:
                 if db.pending():
                     raise
@@ -213,6 +224,9 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
     while True:
         runner = Runner(game, reader, db, cfg)
         run_day = runner.run_day
+        if interrupted_budget is not None and interrupted_budget[0] == run_day:
+            runner.steps = interrupted_budget[1]
+        interrupted_budget = None
         phase = "reconcile"
         try:
             pending = db.pending()
@@ -318,10 +332,9 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
         except (StopRequested, ReceiptPending):
             raise
         except FocusLost:
-            if not watch:
-                raise
+            interrupted_budget = (run_day, runner.steps)
             resume_orders = resume_orders or phase == "orders"
-            wait_for_daily_check(game, datetime.now(GAME_ZONE))
+            wait_after_focus_loss(game)
             continue
         except OCRUnavailable as err:
             if not watch:
@@ -606,10 +619,8 @@ def main(argv, *, cfg=None):
             step("检查后台窗口" if cfg.get("background_run") else "切换游戏前台", "等待游戏窗口就绪")
             game.focus()
         except FocusLost:
-            if not launched and args.command not in {"watch", "dispatch", "gather"}:
-                raise
             if not launched:
-                wait_for_daily_check(game, datetime.now(GAME_ZONE))
+                wait_after_focus_loss(game)
         try:
             game.prepare_task(reader, launched=launched)
         except LauncherRequired as required:
@@ -639,143 +650,219 @@ def main(argv, *, cfg=None):
                 )
         if args.command == "run":
             return run_daily(game, reader, db, cfg, watch=False)
-        if args.command == "dispatch":
-            while True:
-                try:
-                    runner = Runner(game, reader, db, cfg)
-                    runner.reconcile()
-                    show(Home(runner).dispatch())
-                    return
-                except FocusLost:
-                    wait_for_daily_check(game, datetime.now(GAME_ZONE))
-        runner = Runner(game, reader, db, cfg)
-        step("检查未完成流水")
-        if args.command != "gather":
-            runner.reconcile()
-        home = Home(runner)
-        if args.command == "fill-seeds":
-            show(home.fill_seeds())
+        return run_individual_task(game, reader, db, cfg, args)
+
+
+def finish_submitted_cook(home, batch):
+    name, before, amount = batch["item"], batch["before"], batch["count"]
+    frame, selected, stock = home.recipe(name)
+    if selected != name or stock != before:
+        raise ReceiptPending(f"烹饪 {name} 已排产 {amount} 份，原库存 {before}，当前 {stock}；领取仍待核对")
+    step("续等原烹饪批次", f"{name} × {amount}，等待原锅完成并领取", state="等待中")
+    deadline = time.monotonic() + max(180, amount * 30)
+    while time.monotonic() < deadline:
+        home.r.check_day()
+        ready = home.fac.ready(frame)
+        if ready is not None:
+            _, after = home.claim_food(frame, selected, before, ready, expected_amount=amount)
+            return after - before
+        home.g.sleep(0.7)
+        frame, _ = home.nav.wait({"kitchen"})
+    raise ReceiptPending(f"已排产的 {name} × {amount} 尚未核实领取")
+
+
+def run_individual_task(game, reader, db, cfg, args):
+    first_action = db.last_action_id()
+    day = db.day
+    resumed = False
+    progress = {}
+    while True:
+        try:
+            runner = Runner(game, reader, db, cfg)
+            receipts = []
+            if args.command != "gather":
+                step("检查未完成流水")
+                runner.reconcile()
+            if resumed:
+                if db.day != day:
+                    raise GameDayChanged("前台单任务等待期间已换日，已核对未决流水并保留原目标")
+                receipts = [(row["kind"], json.loads(row["payload"])) for row in db.db.execute(
+                    "SELECT kind,payload FROM actions WHERE id>? AND status='verified' ORDER BY id", (first_action,)
+                )]
+            return perform_individual_task(args, runner, Home(runner), cfg, progress, receipts)
+        except FocusLost:
+            wait_after_focus_loss(game)
+            resumed = True
+
+
+def perform_individual_task(args, runner, home, cfg, progress, receipts):
+    db = runner.db
+    if args.command == "dispatch":
+        show(home.dispatch())
+        return
+    if args.command == "fill-seeds":
+        show(home.fill_seeds())
+        return
+    if args.command in {"collect-buildings", "collect-ranch"}:
+        show(
+            home.baskets(
+                ["building" if args.command == "collect-buildings" else "ranch"]
+            )
+        )
+        return
+    if args.command == "cook":
+        limit = args.count or cfg.get("food_batch", 8)
+        claimed = 0
+        if receipts:
+            from merchant.food_recipes import configured_recipes, recipe_name
+            names = [args.recipe] if args.recipe else configured_recipes(cfg)
+            allowed = {recipe_name(name) for name in names}
+            claimed = sum(p["amount"] for kind, p in receipts if kind == "food_claim"
+                          and (not allowed or recipe_name(p["selected"]) in allowed))
+            submitted = next((p for kind, p in reversed(receipts) if kind == "cook"), None)
+            if submitted:
+                claimed_batch = any(kind == "food_claim" and p.get("selected") == submitted["item"]
+                                    and p.get("before") == submitted["before"]
+                                    and p.get("amount") == submitted["count"] for kind, p in receipts)
+                show(claimed if claimed_batch else claimed + finish_submitted_cook(home, submitted))
+                return
+            if claimed >= limit:
+                show(claimed)
+                return
+            limit -= claimed
+        result = (
+            home.cook(args.recipe, limit)
+            if args.recipe is not None
+            else home.cook_configured(cfg, limit=limit)
+        )
+        show(result + claimed)
+        return
+    if args.command == "feed":
+        show(home.maintain(cfg, cook_if_needed=False))
+        return
+    if args.command == "kitchen-day":
+        show(home.maintain(cfg))
+        return
+    if args.command in {"approach", "gather"}:
+        field = Field(
+            runner.nav, db, avoid_obstacles=cfg["gather_avoid_obstacles"],
+            auto_battle=cfg["gather_auto_battle"],
+        )
+        count = getattr(args, "count", 1)
+        if not 1 <= count <= 100:
+            raise ValueError("每种材料的采集点数应为 1 到 100")
+        for item in [args.item, *getattr(args, "next", [])]:
+            stop_at = getattr(args, "stop_at", 3)
+            if args.command == "gather":
+                show(gather_with_focus_recovery(
+                    runner, field, item, count, stop_at, not args.walk
+                ))
+            else:
+                show(field.run(item, False, stop_at, not args.walk))
+        return
+    if args.command in {"supply-step", "trace", "produce"}:
+        if "produced" in progress:
+            runner.nav.go("orders")
+            show(progress["produced"])
             return
-        if args.command in {"collect-buildings", "collect-ranch"}:
-            show(
-                home.baskets(
-                    ["building" if args.command == "collect-buildings" else "ranch"]
+        if args.command == "supply-step" and any(kind in {"craft", "claim", "gather"} for kind, _ in receipts):
+            print("本工单的一步补料已由流水核实。", flush=True)
+            return
+        if getattr(args, "order", None):
+            matches = [
+                c for c in runner.board()["orders"] if c["name"] == args.order
+            ]
+            if len(matches) != 1:
+                raise Stopped(
+                    f"已读到 {len(matches)} 张名为 {args.order} 的订单，无法唯一定位"
                 )
+            args.slot = matches[0]["slot"] + 1
+        state = runner.board(args.slot - 1)
+        card = next(
+            (c for c in state["orders"] if c["slot"] == args.slot - 1), None
+        )
+        if not card or len(card["needs"]) < args.need:
+            raise Stopped("该卡片或所选材料的数量未识别")
+        if getattr(args, "order", None) and card["name"] != args.order:
+            raise Stopped("制作前订单位置已改变")
+        if identity(card) != progress.setdefault("card", identity(card)):
+            raise Stopped("恢复时原订单或材料内容已改变，保留原手工制作目标")
+        need = card["needs"][args.need - 1]
+        if args.command == "trace":
+            path = runner.facility.trace(need)
+            (db.base / "last_trace.json").write_text(
+                json.dumps(path, ensure_ascii=False, indent=2), encoding="utf-8"
             )
+            show(path)
             return
-        if args.command == "cook":
-            limit = args.count or cfg.get("food_batch", 8)
-            result = (
-                home.cook(args.recipe, limit)
-                if args.recipe is not None
-                else home.cook_configured(cfg, limit=limit)
-            )
+        if args.count < 1:
+            raise ValueError("数量必须为正整数")
+        if need["have"] >= need["want"]:
+            print("所选材料已足量")
+            return
+        if args.command == "produce":
+            order_day = db.day
+            try:
+                result = runner.fulfill_need(
+                    need, limit=args.count, ingredient=args.ingredient,
+                    absolute_target=lambda suggested: progress.setdefault("stock_target", suggested),
+                )
+            except NoUsableSource as exc:
+                if (
+                    order_day != db.day
+                    or db.pending()
+                    or need["item"] in runner.routes
+                ):
+                    raise
+                db.remember_unavailable_order_source(
+                    order_day,
+                    json.dumps(identity(card), ensure_ascii=False),
+                    card["slot"],
+                    need,
+                )
+                runner.nav.go("orders")
+                print(
+                    f"{exc}。已保留原卡信息，自动处理订单时优先免费刷新。",
+                    flush=True,
+                )
+                return
+            progress["produced"] = result
+            runner.nav.go("orders")
             show(result)
             return
-        if args.command == "feed":
-            show(home.maintain(cfg, cook_if_needed=False))
-            return
-        if args.command == "kitchen-day":
-            show(home.maintain(cfg))
-            return
-        if args.command in {"approach", "gather"}:
-            field = Field(
-                runner.nav, db, avoid_obstacles=cfg["gather_avoid_obstacles"],
-                auto_battle=cfg["gather_auto_battle"],
-            )
-            count = getattr(args, "count", 1)
-            if not 1 <= count <= 100:
-                raise ValueError("每种材料的采集点数应为 1 到 100")
-            for item in [args.item, *getattr(args, "next", [])]:
-                stop_at = getattr(args, "stop_at", 3)
-                if args.command == "gather":
-                    show(gather_with_focus_recovery(
-                        runner, field, item, count, stop_at, not args.walk
-                    ))
-                else:
-                    show(field.run(item, False, stop_at, not args.walk))
-            return
-        if args.command in {"supply-step", "trace", "produce"}:
-            if getattr(args, "order", None):
-                matches = [
-                    c for c in runner.board()["orders"] if c["name"] == args.order
-                ]
-                if len(matches) != 1:
-                    raise Stopped(
-                        f"已读到 {len(matches)} 张名为 {args.order} 的订单，无法唯一定位"
-                    )
-                args.slot = matches[0]["slot"] + 1
-            state = runner.board(args.slot - 1)
-            card = next(
-                (c for c in state["orders"] if c["slot"] == args.slot - 1), None
-            )
-            if not card or len(card["needs"]) < args.need:
-                raise Stopped("该卡片或所选材料的数量未识别")
-            if getattr(args, "order", None) and card["name"] != args.order:
-                raise Stopped("制作前订单位置已改变")
-            need = card["needs"][args.need - 1]
-            if args.command == "trace":
-                path = runner.facility.trace(need)
-                (db.base / "last_trace.json").write_text(
-                    json.dumps(path, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
-                show(path)
-                return
-            if args.count < 1:
-                raise ValueError("数量必须为正整数")
-            if need["have"] >= need["want"]:
-                print("所选材料已足量")
-                return
-            if args.command == "produce":
-                order_day = db.day
-                try:
-                    result = runner.fulfill_need(
-                        need, limit=args.count, ingredient=args.ingredient
-                    )
-                except NoUsableSource as exc:
-                    if (
-                        order_day != db.day
-                        or db.pending()
-                        or need["item"] in runner.routes
-                    ):
-                        raise
-                    db.remember_unavailable_order_source(
-                        order_day,
-                        json.dumps(identity(card), ensure_ascii=False),
-                        card["slot"],
-                        need,
-                    )
-                    runner.nav.go("orders")
-                    print(
-                        f"{exc}。已保留原卡信息，自动处理订单时优先免费刷新。",
-                        flush=True,
-                    )
-                    return
-                runner.nav.go("orders")
-                show(result)
-                return
-            print(
-                runner.facility.supply(need, cfg["production_wait_seconds"], args.count)
-            )
-            show(runner.read())
-            return
-        if args.command in {"orders", "refresh"}:
-            state = runner.orders(
-                refresh_only=args.command == "refresh",
-                refresh_limit=getattr(args, "limit", None),
-            )
-            report_orders(state, cfg)
-        if args.command in {"sell", "scan"}:
-            if args.command == "sell" and not cfg.get("daily_orders", True):
-                runner.unsolved = runner.sale_reservations()
-            report = runner.market(
-                bool(runner.unsolved),
-                execute=args.command != "scan",
-                only=getattr(args, "only", None),
-                limit=getattr(args, "limit", None),
-            )
-            show(report)
+        print(
+            runner.facility.supply(need, cfg["production_wait_seconds"], args.count)
+        )
+        show(runner.read())
         return
+    limit = getattr(args, "limit", None)
+    finished = sum(kind == args.command for kind, _ in receipts)
+    if limit is not None and args.command in {"sell", "refresh"}:
+        if limit < 1:
+            raise ValueError("交易或刷新次数必须为正整数")
+        if finished >= limit:
+            show({"已核实": finished, "上限": limit})
+            return
+        limit -= finished
+    if args.command in {"orders", "refresh"}:
+        state = runner.orders(
+            refresh_only=args.command == "refresh",
+            refresh_limit=limit,
+        )
+        report_orders(state, cfg)
+    if args.command in {"sell", "scan"}:
+        if args.command == "sell" and not cfg.get("daily_orders", True):
+            runner.unsolved = runner.sale_reservations()
+        report = runner.market(
+            bool(runner.unsolved),
+            execute=args.command != "scan",
+            only=getattr(args, "only", None),
+            limit=limit,
+        )
+        if args.command == "sell" and finished:
+            report["sold"] = finished + report.get("sold", 0)
+        show(report)
+    return
 
 
 if __name__ == "__main__":

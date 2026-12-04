@@ -137,6 +137,13 @@ def identity(card):
     )
 
 
+def inspection_key(card, state):
+    # A spelling change in an unreadable title does not create a new order.
+    # Only limits repeated reads; transactions still use the full identity.
+    needs = tuple((n.get("item") or unnamed_order_material(card), n["want"]) for n in card["needs"])
+    return (card["slot"], tuple(state["quota"]), state.get("refresh"), card.get("tier"), card["reward"], needs)
+
+
 def unnamed_order_material(card):
     needs = card.get("needs", ())
     if (
@@ -442,7 +449,7 @@ class Runner:
         self.order_stock.clear()
         opened = self.nav.board_entries != self.last_board_entry
         self.last_board_entry = self.nav.board_entries
-        previously_top = self.top_board_ids is not None and abs(self.board_scroll) <= 12
+        previously_top = (self.top_board_ids is not None or bool(self.slot_positions)) and abs(self.board_scroll) <= 12
         if slot is None and (opened or previously_top):
             frame = self.g.frame()
             quota = self.r.board_quota(frame)
@@ -450,17 +457,30 @@ class Runner:
                 state = self.r.read(frame, 0)
                 cards = state.get("orders", [])
                 ids = Counter(identity(card) for card in cards)
+                heads = sorted(self.r.board_heads(frame))
+                stable_layout = True
+                if not opened and ids != self.top_board_ids:
+                    # The quota can remain unchanged when a card is replaced.
+                    # Re-read the physical row without scrolling or relying on its title.
+                    fresh = self.g.frame()
+                    repeated = sorted(self.r.board_heads(fresh))
+                    stable_layout = self.r.board_quota(fresh) == quota and len(heads) == len(repeated) and all(
+                        a[0] == b[0] and abs(a[2] - b[2]) <= 8 for a, b in zip(heads, repeated)
+                    )
                 if (
                     state.get("quota") == quota
                     and self.is_full_top_view(state)
-                    and (opened or ids == self.top_board_ids)
-                    and len(self.r.board_heads(frame)) == len(cards)
+                    and len(heads) == len(cards)
+                    and stable_layout
                 ):
                     self.board_scroll = 0
                     self.board_view = state
                     self.slot_positions = {card["slot"]: 0 for card in cards}
                     self.top_board_ids = ids
-                    self.log(f"当前屏已读全 {len(cards)} 张订单。", flush=True)
+                    if all(complete_order(card) for card in cards):
+                        self.log(f"当前屏已读全 {len(cards)} 张订单。", flush=True)
+                    else:
+                        self.log(f"当前屏可见全部 {len(cards)} 个订单卡位，原地复核未识别材料。", flush=True)
                     return state
         self.board_view = None
         self.slot_positions.clear()
@@ -496,7 +516,6 @@ class Runner:
             0 <= card["slot"] < 4
             and card.get("offset_y") is not None
             and abs(card["offset_y"]) <= 12
-            and complete_order(card)
             for card in cards
         )
 
@@ -506,25 +525,40 @@ class Runner:
         self.board_scroll = 0
         seen = {}
         positions = {}
-        stable = None
+        last_picture = None
+        stationary = 0
+        reached_end = False
         quota = None
+        refresh = None
         anchor_phase = 0
         unanchored_steps = 0
         for _ in range(36):
             state = self.read()
             if state.get("scene") != "orders" or state.get("quota") is None:
                 return None
-            if quota is not None and state["quota"] != quota:
+            first_view = quota is None
+            if not first_view and (state["quota"] != quota or (
+                refresh is not None and state.get("refresh") is not None and state["refresh"] != refresh
+            )):
                 return None
             quota = state["quota"]
+            refresh = state.get("refresh")
             phase = state["row_phase"]
             if phase is None and state["orders"]:
+                return None
+            if first_view and phase is not None and min(phase, 660 - phase) > 15:
+                # A wheel request alone does not establish row zero.
                 return None
             if any(c["slot"] == slot and complete_order(c) for c in state["orders"]):
                 self.board_view = state
                 return state
             for card in state["orders"]:
                 previous = seen.get(card["slot"])
+                if (previous and complete_order(previous) and complete_order(card)
+                        and inspection_key(previous, state) != inspection_key(card, state)):
+                    # The same measured slot changed while the board was being
+                    # traversed. Do not combine cards from two different boards.
+                    return None
                 if previous is None or (
                     not complete_order(previous) and complete_order(card)
                 ):
@@ -532,16 +566,38 @@ class Runner:
                     positions[card["slot"]] = self.board_scroll
             if len(seen) >= state["quota"][0]:
                 break
+            if reached_end:
+                raise Stopped(
+                    f"订单看板已停在同一页，重新读图仍只核对到 {len(seen)}/{quota[0]} 张，已停止滚动。"
+                )
             if phase is not None:
                 anchor_phase = phase
-            self.g.scroll(1670, 910, -2)
+            # Submitted orders can leave an entire row empty. Pass the gap
+            # without repeatedly sending small wheel movements to bare wood.
+            ticks = 6 if unanchored_steps >= 2 else 2
+            self.g.scroll(1670, 910, -ticks)
             self.g.sleep(0.55)
-            unanchored_steps += 1
-            heads = self.r.board_heads(self.g.frame())
+            unanchored_steps += ticks // 2
+            frame = self.g.frame()
+            picture = miniature(frame.crop((850, 215, 2450, 1210)), (140, 86))
+            if last_picture is not None and difference(picture, last_picture) <= 1.5:
+                stationary += 1
+            else:
+                stationary = 0
+            last_picture = picture
+            heads = self.r.board_heads(frame)
+            if heads and stationary >= 2:
+                # Both independent wheel attempts left the visible card image
+                # in place. Ignore small OCR fluctuations in its measured row.
+                reached_end = True
+                continue
             if not heads:
-                # Submitted cards leave holes. A viewport between occupied
-                # rows may contain only the wooden board.
-                stable = None
+                # A stationary fragment of a light order card proves the
+                # physical end. Unmarked wood may still separate occupied rows.
+                has_paper = (picture.min(axis=2) > 155).mean() > 0.04
+                last_row = (quota[1] - 1) // 4
+                passed_all_rows = self.board_scroll + 90 * unanchored_steps >= 660 * last_row + 405
+                reached_end = stationary >= 2 and (has_paper or passed_all_rows)
                 continue
             new_phase = heads[0][2] % 660
             advance = (anchor_phase - new_phase + 5) % 660 - 5
@@ -556,13 +612,8 @@ class Runner:
             elif advance > 395:
                 return None
             unanchored_steps = 0
-            if abs(advance) <= 4:
-                if stable == new_phase:
-                    break
-                stable = new_phase
-            else:
+            if abs(advance) > 4:
                 self.board_scroll += advance
-                stable = None
         if len(seen) != quota[0]:
             return None
         if slot is None:
@@ -584,6 +635,7 @@ class Runner:
             return self.read()
         # Seek from the current viewport. Limit each movement to under half a
         # row so a visible heading can disambiguate the measured scroll offset.
+        still_reads = 0
         for movement in range(1, 17):
             distance = target - self.board_scroll
             if abs(distance) < 25:
@@ -600,6 +652,7 @@ class Runner:
                 measured = max(0, 660 * round((expected + phase) / 660) - phase)
                 if abs(measured - expected) > 150:
                     return None
+                still_reads = still_reads + 1 if abs(measured - self.board_scroll) <= 4 else 0
                 self.board_scroll = measured
                 view = self.r.read(frame, measured)
                 if view.get("scene") != "orders" or any(
@@ -610,10 +663,13 @@ class Runner:
                         flush=True,
                     )
                     return view
+                if still_reads >= 2:
+                    return None
             else:
                 # Empty rows can separate occupied ones. Only a later visible
                 # heading and a matching card can authorize a click.
                 self.board_scroll = expected
+                still_reads = 0
         return self.read()
 
     def confirm_order(self, state, card, action):
@@ -1086,7 +1142,7 @@ class Runner:
             points=points_done,
         )
 
-    def fulfill_need(self, need, *, limit=None, ingredient=None, source=None):
+    def fulfill_need(self, need, *, limit=None, ingredient=None, source=None, absolute_target=None):
         if ingredient is not None and limit is None:
             raise ValueError("制作中间原料时需要指定数量")
         self.check_day()
@@ -1103,6 +1159,7 @@ class Runner:
                 gather=gather,
                 check_day=self.check_day,
                 log=self.log,
+                **({"absolute_target": absolute_target} if absolute_target is not None else {}),
                 **({"source": source} if source is not None else {}),
             )
         except FieldTargetUnavailable as error:
@@ -1117,6 +1174,8 @@ class Runner:
             expected = result["before"] + limit
         elif limit is not None:
             expected = min(expected, need["have"] + limit)
+        if absolute_target is not None:
+            expected = absolute_target(expected)
         if result["target"] < expected or result["after"] < result["target"]:
             raise Unavailable(
                 f"{result['item']} 当前库存 {result['after']}，仍未达到目标 {expected}"
@@ -2143,7 +2202,7 @@ class Runner:
         workshop_rechecks = {}
         workshop_started = {}
         inspected_materials = set()
-        rescanned_slots = set()
+        rescanned_cards = set()
         observations = self.db.unavailable_order_sources(self.run_day)
         previous_refresh = self.db.last_order_refresh(self.run_day)
         refreshed = 0
@@ -2191,8 +2250,12 @@ class Runner:
             unreadable_slots = {
                 c["slot"]
                 for c in state["orders"]
-                if changed_reads[(c["slot"], identity(c), tuple(state["quota"]))] >= 2
+                if changed_reads[inspection_key(c, state)] >= 2
             }
+            now = time.monotonic()
+            for key, deadline in tuple(workshop_rechecks.items()):
+                if deadline <= now:
+                    del workshop_rechecks[key]
             waiting_workshop = {
                 identity(c): c["slot"] for c in state["orders"]
                 if identity(c) in workshop_rechecks
@@ -2223,17 +2286,19 @@ class Runner:
                     ),
                 ),
             )
-            choice = (
-                None
-                if refresh_limit is not None and refreshed >= refresh_limit
-                else select_order(
+            prices = self.db.today_prices()
+
+            def choose_order(excluded=()):
+                if refresh_limit is not None and refreshed >= refresh_limit:
+                    return None
+                return select_order(
                     ranked,
                     self.cfg,
                     used,
                     lambda _: True,
-                    prices=self.db.today_prices(),
+                    prices=prices,
                     blocked_slots=blocked_slots,
-                    waiting_slots=unreadable_slots | waiting_slots,
+                    waiting_slots=(unreadable_slots | waiting_slots).union(excluded),
                     no_source_slots=no_source,
                     original_source_slots=original,
                     skip_refresh_slots=skip_refresh,
@@ -2242,19 +2307,19 @@ class Runner:
                     allow_quote_scan=quote_scan_days is not None
                     and day not in quote_scan_days,
                 )
-            )
+            choice = choose_order()
             if not refresh_only and (not choice or choice[0] != "submit"):
                 unknown = next(
                     (
                         c
                         for c in ranked["orders"]
                         if unidentified_order_need(c) is not None
-                        and (c["slot"], identity(c)) not in inspected_materials
+                        and inspection_key(c, state) not in inspected_materials
                     ),
                     None,
                 )
                 if unknown is not None:
-                    inspected_materials.add((unknown["slot"], identity(unknown)))
+                    inspected_materials.add(inspection_key(unknown, state))
                     index = unidentified_order_need(unknown)
                     try:
                         confirmed = self.identify_order_material(
@@ -2289,23 +2354,23 @@ class Runner:
                     continue
             if not choice:
                 unread = {c["slot"] for c in state["orders"] if not complete_order(c)}
-                if not refresh_only and unread - rescanned_slots:
-                    rescanned_slots.update(unread)
+                untried = {
+                    inspection_key(c, state) for c in state["orders"] if c["slot"] in unread
+                } - rescanned_cards
+                if not refresh_only and untried:
+                    rescanned_cards.update(untried)
                     self.log("仍有订单的读数不全，重新扫描看板并复核材料。", flush=True)
-                    inspected_materials.clear()
+                    inspected_materials.difference_update(untried)
                     continue
                 if waiting_workshop and not refresh_only:
+                    if maintenance_due and maintenance_due():
+                        self.unsolved = state["orders"]
+                        return None
                     first = min(waiting_workshop, key=workshop_rechecks.get)
                     delay = max(0.0, workshop_rechecks.pop(first) - time.monotonic())
-                    task_events.step("复查工坊队列", f"第 {waiting_workshop[first] + 1} 张订单，{delay:.0f} 秒后核对", state="等待中")
-                    while delay > 0:
-                        if maintenance_due and maintenance_due():
-                            self.unsolved = state["orders"]
-                            return None
-                        interval = min(15.0, delay)
-                        self.g.sleep(interval)
-                        self.check_day()
-                        delay -= interval
+                    task_events.step("回工坊核对制作", f"其他订单暂无可执行操作，重查第 {waiting_workshop[first] + 1} 张"
+                                     f"订单的实际队列（上次预计剩余 {delay:.0f} 秒）")
+                    snapshot = state
                     continue
                 self.unsolved = state["orders"]
                 self.field_retry_at = min(
@@ -2374,7 +2439,7 @@ class Runner:
             if self.db.day != day:
                 continue
             if fresh_card is None:
-                key = (slot, identity(card), tuple(state["quota"]))
+                key = inspection_key(card, state)
                 changed_reads[key] += 1
                 if changed_reads[key] >= 2:
                     self.log(
@@ -2396,6 +2461,13 @@ class Runner:
                     need = fresh_card["needs"][card["needs"].index(need)]
                 checking = need
                 self.facility.order_card = json.dumps(identity(fresh_card), ensure_ascii=False)
+                other_action = choose_order({slot})
+                other_due = min((workshop_rechecks[k] for k in waiting_workshop
+                                 if waiting_workshop[k] != slot), default=float("inf"))
+                self.facility.stay_for_order_queue = lambda: (
+                    other_action is None and time.monotonic() < other_due
+                    and not (maintenance_due and maintenance_due())
+                )
                 try:
                     try:
                         result = self.fulfill_order_need(need)
@@ -2459,7 +2531,7 @@ class Runner:
                         workshop_rechecks[key] = now + delay
                     workshop_cards.add(self.facility.order_card)
                     self.order_stock.clear()
-                    task_events.step("工坊排队", f"{queue}，返回看板处理其他订单", state="等待中")
+                    task_events.step("工坊排队", f"{queue}，返回看板核对其他可处理事项", state="等待中")
                     snapshot = self.reopen_order_view(state)
                     continue
                 except Unavailable as error:
@@ -2501,6 +2573,7 @@ class Runner:
                     continue
                 finally:
                     self.facility.order_card = None
+                    self.facility.stay_for_order_queue = None
                 continue
             dx = (0, 404, 807, 1210)[slot % 4] + fresh_card.get("offset_x", 0)
             dy = fresh_card.get("offset_y", 0)

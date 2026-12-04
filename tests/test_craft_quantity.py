@@ -10,6 +10,7 @@ from merchant.facility import Facility, Unavailable
 from merchant.ocr import OCR
 from merchant.store import Ledger
 from merchant.vision import ROOT, Reader
+from merchant.window import FocusLost, Game
 
 
 class CraftQuantityTests(unittest.TestCase):
@@ -125,7 +126,7 @@ class CraftQuantityTests(unittest.TestCase):
                         expected,
                     )
 
-    def run_workshop(self, maximum, *, unreadable=False, transient=False):
+    def run_workshop(self, *, focus=True, accepted=None, transient=False):
         game, ledger = Mock(), Mock()
         facility = Facility(game, self.reader, ledger)
         name = "精鞣皮革"
@@ -139,11 +140,12 @@ class CraftQuantityTests(unittest.TestCase):
         facility.active = lambda frame: active
         facility.materials = Mock(return_value=[((1732, 482), (3, 1))])
         facility.back = Mock()
+        facility.quantity_has_focus = Mock(return_value=focus)
 
         def product(frame):
             nonlocal transient
-            seen = None if unreadable and quantity != 1 else quantity
-            if transient and quantity == maximum:
+            seen = quantity
+            if transient and quantity != 1:
                 seen = 3
                 transient = False
             logs.append(("read", seen))
@@ -151,23 +153,25 @@ class CraftQuantityTests(unittest.TestCase):
 
         def click(x, y):
             nonlocal quantity, active
-            if (x, y) == (2215, 1109):
-                quantity = maximum
-            elif (x, y) == (2160, 1109):
-                quantity += 1
-            elif (x, y) == (1755, 1109):
-                quantity -= 1
-            elif (x, y) == (2096, 1205):
+            if (x, y) == (2096, 1205):
                 self.assertEqual(logs[-2:], [("read", 3), ("read", 3)])
                 self.assertEqual(quantity, 3)
                 active = True
-            else:
+            elif (x, y) not in {(1956, 1109), (1956, 1050)}:
                 self.fail(f"Unexpected button {(x, y)}")
             logs.append(("click", (x, y)))
 
+        def edit(value=None):
+            nonlocal quantity
+            if value is not None:
+                self.assertTrue(focus)
+                quantity = value if accepted is None else accepted
+            logs.append(("edit", value))
+
         facility.product = product
         game.click.side_effect = click
-        if unreadable:
+        game.edit_quantity.side_effect = edit
+        if not focus or accepted not in (None, 3):
             with self.assertRaises(Unavailable):
                 facility.supply(need, 0)
             ledger.begin.assert_not_called()
@@ -176,18 +180,46 @@ class CraftQuantityTests(unittest.TestCase):
             ledger.begin.assert_called_once_with(
                 "craft", dict(item=name, batches=3, stock_before=6)
             )
-        return [value for event, value in logs if event == "click"]
+        return [value for event, value in logs if event != "read"]
 
-    def test_larger_maximum_is_reduced_before_starting(self):
+    def test_sets_absolute_quantity_and_verifies_before_production(self):
         self.assertEqual(
-            self.run_workshop(5, transient=True),
-            [(2215, 1109), (1755, 1109), (1755, 1109), (2096, 1205)],
+            self.run_workshop(),
+            [(1956, 1109), None, 3, (1956, 1050), (2096, 1205)],
         )
 
-    def test_lower_selection_is_corrected_before_starting(self):
+    def test_game_clamps_quantity_and_transient_read_does_not_start_production(self):
         self.assertEqual(
-            self.run_workshop(2), [(2215, 1109), (2160, 1109), (2096, 1205)]
+            self.run_workshop(accepted=2, transient=True),
+            [(1956, 1109), None, 3, (1956, 1050)],
         )
 
-    def test_unknown_quantity_never_starts_crafting(self):
-        self.assertEqual(self.run_workshop(5, unreadable=True), [(2215, 1109)])
+    def test_missing_editor_focus_never_types_digits_or_starts_crafting(self):
+        self.assertEqual(self.run_workshop(focus=False), [(1956, 1109), None])
+
+    def test_quantity_focus_is_local_to_digits(self):
+        resting = Image.new("RGB", (2560, 1440), (221, 221, 221))
+        caret = resting.copy()
+        caret.paste("black", (1972, 1098, 1974, 1121))
+        self.assertTrue(Facility.quantity_has_focus(resting, caret, 23))
+        selected = resting.copy()
+        selected.paste("#5378A3", (1939, 1096, 1972, 1123))
+        self.assertTrue(Facility.quantity_has_focus(resting, selected, 23))
+        unrelated = resting.copy()
+        unrelated.paste("white", (1780, 1082, 2115, 1137))
+        self.assertFalse(Facility.quantity_has_focus(resting, unrelated, 23))
+        self.assertFalse(Facility.quantity_has_focus(resting, resting, 23))
+
+    def test_focus_loss_between_digits_cannot_type_into_another_window(self):
+        game = Game.__new__(Game)
+        game.hwnd = 12345
+        game.check_stop = Mock()
+        game.foreground = Mock(side_effect=[True, False])
+        with patch("merchant.window.user32.SendMessageTimeoutW", return_value=1) as send_to_game:
+            with patch("merchant.window.send") as system_input:
+                with self.assertRaises(FocusLost):
+                    game.edit_quantity(29)
+        system_input.assert_not_called()
+        self.assertEqual(send_to_game.call_count, 1)
+        hwnd, message, char = send_to_game.call_args.args[:3]
+        self.assertEqual((hwnd.value, message, char.value), (12345, 0x0102, ord("2")))

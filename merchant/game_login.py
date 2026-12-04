@@ -295,26 +295,21 @@ def enter_game(game, reader, *, timeout=150, already_running=False):
     deadline = time.monotonic() + timeout
     if not already_running:
         step("等待进入游戏", "正在识别登录画面和活动弹窗")
-    focus_attempts = 0
     while time.monotonic() < deadline:
         try:
             return _wait_for_entry(game, nav, deadline, already_running)
         except FocusLost:
-            step("等待游戏窗口", "客户端正在切换窗口，回到游戏后继续")
-            retry_at = time.monotonic() + 2
-            while not game.foreground(reconnect=True) and time.monotonic() < deadline:
+            step("等待游戏回到前台", "游戏准备已暂停，切回游戏后继续", state="等待中")
+            last = time.monotonic()
+            while not game.foreground(reconnect=True):
                 game.check_stop()
-                if (
-                    not already_running
-                    and game.hwnd
-                    and focus_attempts < 2
-                    and time.monotonic() >= retry_at
-                ):
-                    focus_attempts += 1
-                    try:
-                        game.focus()
-                    except FocusLost:
-                        retry_at = time.monotonic() + 5
+                now = time.monotonic()
+                if game.hwnd:
+                    # Time in another application is not a login timeout.
+                    deadline += now - last
+                elif now >= deadline:
+                    break
+                last = now
                 time.sleep(0.2)
     raise SceneUnavailable("客户端尚未恢复前台，请查看游戏窗口")
 
