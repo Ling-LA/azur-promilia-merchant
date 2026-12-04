@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import DEFAULT, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, Mock, call, patch
 
 import merchant_tool
 
@@ -223,12 +223,45 @@ class SubmitFirstTests(unittest.TestCase):
             runner = app["Runner"].return_value
             need = dict(item="月麻布", have=10, want=30)
             runner.board.return_value = dict(
-                orders=[dict(name="月麻布大量供应", slot=0, needs=[need])]
+                orders=[dict(name="月麻布大量供应", slot=0, reward=15000, needs=[need])]
             )
             runner.fulfill_need.return_value = dict(
                 item="月麻布", before=10, after=30, target=30
             )
             merchant_tool.main(["produce", "--slot", "1", "--count", "20"], cfg={})
             runner.board.assert_called_once_with(0)
-            runner.fulfill_need.assert_called_once_with(need, limit=20, ingredient=None)
+            runner.fulfill_need.assert_called_once_with(
+                need, limit=20, ingredient=None, absolute_target=ANY
+            )
             runner.nav.go.assert_called_once_with("orders")
+
+    def test_manual_production_keeps_original_stock_target_after_focus_loss(self):
+        db, runner = Mock(), Mock()
+        db.db.execute.return_value = []
+        runner.db = db
+        before = order(0, "月麻布", 15000, 10, 100, "材料不足")
+        resumed = order(0, "月麻布", 15000, 18, 100, "材料不足")
+        runner.board.side_effect = [dict(orders=[before]), dict(orders=[resumed])]
+        targets = []
+
+        def fulfill(need, *, limit, ingredient, absolute_target):
+            targets.append(absolute_target(need["have"] + limit))
+            if len(targets) == 1:
+                raise merchant_tool.FocusLost("测试切离游戏")
+            return dict(item=need["item"], before=need["have"], after=30, target=targets[-1])
+
+        runner.fulfill_need.side_effect = fulfill
+        args = SimpleNamespace(command="produce", slot=1, need=1, count=20, ingredient=None)
+        with (
+            patch.object(merchant_tool, "Runner", return_value=runner),
+            patch.object(merchant_tool, "wait_after_focus_loss") as wait,
+            patch.object(merchant_tool, "show") as show,
+        ):
+            game = Mock()
+            merchant_tool.run_individual_task(game, Mock(), db, {}, args)
+
+        self.assertEqual(targets, [30, 30])
+        self.assertEqual(runner.reconcile.call_count, 2)
+        wait.assert_called_once_with(game)
+        runner.nav.go.assert_called_once_with("orders")
+        show.assert_called_once_with(dict(item="月麻布", before=18, after=30, target=30))
