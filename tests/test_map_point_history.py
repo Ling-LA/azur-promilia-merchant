@@ -16,6 +16,7 @@ from merchant.map_target import (
     confirm_pending_selection,
     large_pointer,
     map_centre_sample,
+    map_resource_points,
     pin_action,
     recentered_pin,
     remember_tracked,
@@ -64,6 +65,139 @@ class PointHistoryReplay(unittest.TestCase):
         self.assertIsNone(
             history.exclusions(MapTerrain(Image.new("RGB", self.free.size)))
         )
+
+    def test_each_map_pair_is_aligned_once_for_all_candidate_points(self):
+        original, current = MapTerrain(self.free), MapTerrain(self.panned)
+        with patch.object(original, "_align", wraps=original._align) as align:
+            first = original.locate((1371, 622), current)
+            second = original.locate((1391, 642), current)
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertGreater(np.hypot(second[0] - first[0], second[1] - first[1]), 10)
+        align.assert_called_once_with(current)
+
+    def test_loading_map_with_no_pins_waits_for_the_resource_layer(self):
+        field = Mock()
+        field.nav.go.return_value = self.free
+        point = MapResource(1371, 622, 134)
+        with patch("merchant.map_target.nearby_resources", side_effect=[[], [], [point]]):
+            frame, points = map_resource_points(field, self.sprite, self.free)
+        self.assertIs(frame, self.free)
+        self.assertEqual(points, [point])
+        field.nav.click.assert_not_called()
+
+    def test_split_tracking_banner_checks_the_actual_name_in_its_reading_order(self):
+        nav = Mock()
+        nav.r.ocr.fields.return_value = {"item": "月麻踪中"}
+        nav.labels.return_value = iter([("追踪中", (1250, 203)), ("月麻", (1180, 215))])
+        self.assertTrue(tracked_banner(nav, self.free, "月麻"))
+        nav.labels.return_value = iter([("硬木", (1180, 215)), ("追踪中", (1250, 203))])
+        self.assertFalse(tracked_banner(nav, self.free, "月麻"))
+
+    def test_confirmed_pick_at_an_alternative_retires_only_the_old_terrain_shortlist(self):
+        history, view = PointHistory(), MapTerrain(self.free)
+        anchor = view, (1371, 622)
+        for reason in ("地形受阻", "遇敌"):
+            history.mark_failed(reason)
+            history.proved_other(*anchor)
+            history.displaced()
+        history.current = anchor
+        history.verified_gather()
+        history.mark_failed("地形受阻")
+        self.assertEqual([entry.hostile for entry in history.unlocated], [True])
+        self.assertIn(anchor, history.failed)
+
+    def test_farther_marker_on_same_bearing_requires_the_exact_selected_map_pin(self):
+        view, point = MapTerrain(self.free), MapResource(1371, 622, 134)
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                history, field = PointHistory(), Mock()
+                history.current = view, (710, 1020)
+                history.mark_failed()
+                field.nav.go.side_effect = lambda dest: self.free if dest == "map" else None
+                field.stationary_marker.side_effect = [
+                    Marker(1300, 720, 4), Marker(1310, 725, 38), Marker(1310, 725, 39),
+                ]
+                with (
+                    patch("merchant.map_target.pin_action", return_value="追踪"),
+                    patch("merchant.map_target.nearby_resources", return_value=[point]),
+                    patch("merchant.map_target.tracked_terrain_site",
+                          return_value=(view, (point.x, point.y)) if selected else None) as verify,
+                ):
+                    self.assertEqual(choose_alternative(field, "月麻", self.sprite,
+                                      history=history, reason="地形受阻"), selected)
+                verify.assert_called_once()
+                field.nav.click.assert_called_once_with(2232, 1335)
+
+    def test_reverse_map_alignment_preserves_known_non_hostile_candidates(self):
+        history, original, current = PointHistory(), Mock(), Mock()
+        history.mark_failed("遇敌")
+        history.proved_other(original, (570, 635))
+        history.displaced()
+        original.locate.return_value = None
+        current.locate.side_effect = lambda xy, _: (xy[0]-200, xy[1]+100, 42)
+        options = [MapResource(770, 535, 10), MapResource(810, 540, 15)]
+        self.assertEqual(history.known_alternatives(current, options), {(770, 535)})
+        self.assertTrue(history.unlocated[0].hostile)
+
+    def test_resumed_terrain_selection_accepts_only_a_stable_farther_target_on_same_bearing(self):
+        terrain = MapTerrain(self.free)
+        player, anchor = (1150, 700), (terrain, (1371, 622))
+        cases = (
+            # First/second world distance, actual pin centre, result, HUD reads.
+            (38, 39, anchor[1], True, 2),
+            (38, 44, anchor[1], False, 2),
+            (24, 24, anchor[1], False, 1),
+            (38, 38, (1043, 572), None, 0),
+        )
+        for first, second, pin, expected, reads in cases:
+            with self.subTest(first=first, second=second, pin=pin):
+                history, field = PointHistory(), Mock()
+                history.current = (terrain, (710, 1020))
+                history.mark_failed()
+                pending = PendingSelection(
+                    anchor, (terrain, player), Marker(1280, 720, 11), False, False,
+                    overview=anchor,
+                )
+                history.pending = pending
+                field.nav.wait.return_value = self.free, "resource_details"
+                field.stationary_marker.side_effect = [
+                    Marker(1290, 725, first), Marker(1290, 725, second),
+                ]
+                with patch("merchant.map_target.resource_details", return_value=("月麻", "取消追踪")):
+                    result = confirm_pending_selection(
+                        field, "月麻", self.sprite, history, terrain, player,
+                        (terrain, pin), False, distant=[], unmeasured=[],
+                    )
+                self.assertIs(result, expected)
+                self.assertIs(history.pending, None if expected else pending)
+                self.assertEqual(field.stationary_marker.call_count, reads)
+                field.nav.click.assert_not_called()
+
+    def test_unchanged_world_marker_retries_only_a_proven_inactive_named_pin(self):
+        view, point = MapTerrain(self.free), MapResource(1371, 622, 134)
+        anchor = view, (point.x, point.y)
+        for action, presses in (("追踪", 2), ("取消追踪", 1)):
+            with self.subTest(action=action):
+                history, field = PointHistory(), Mock()
+                history.current = view, (710, 1020)
+                history.mark_failed()
+                field.nav.go.side_effect = lambda dest: self.free if dest == "map" else None
+                field.stationary_marker.side_effect = [
+                    Marker(1300, 720, 4), Marker(1300, 720, 4), Marker(1590, 720, 39)
+                ]
+                with (
+                    patch("merchant.map_target.pin_action", return_value="追踪"),
+                    patch("merchant.map_target.nearby_resources", return_value=[point]),
+                    patch("merchant.map_target.distant_detail",
+                          side_effect=[(action, anchor), ("取消追踪", anchor)]),
+                ):
+                    self.assertTrue(choose_alternative(
+                        field, "月麻", self.sprite, history=history, reason="地形受阻"
+                    ))
+                self.assertEqual([c.args for c in field.nav.click.call_args_list],
+                                 [(2232, 1335)] * presses)
+                self.assertEqual(history.current, anchor)
 
     def test_different_sites_are_picked_after_a_failed_selection_even_if_map_and_player_move(
         self,
@@ -647,7 +781,11 @@ class PointHistoryReplay(unittest.TestCase):
         f.nav.click = Mock()
         f.nav.wait = Mock(
             side_effect=[
+                (self.free, "map"),
+                (self.free, "map"),
+                (self.free, "map"),
                 (menu, "map_overlap"),
+                (self.free, "map"),
                 (self.panned, "resource_details"),
                 (self.panned, "resource_details"),
             ]

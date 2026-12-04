@@ -7,7 +7,8 @@ import time
 import cv2
 import numpy as np
 
-from .map_overlap import overlap_rows
+from .map_close import keep_resource_tracking_button, tracking_banner_close
+from .map_overlap import COMPLETE_NODE, blue_core, overlap_rows
 from .vision import ASSETS
 from .window import Stopped
 
@@ -23,12 +24,6 @@ class UnverifiedWaypoint(Stopped):
 def waypoint_key(name):
     name = re.sub(r"[（(]?(?:未激活|未解锁)[）)]?$", "", name)
     return re.sub(r"[\s·．。•.,，]", "", name)
-
-
-def blue_core(rgb):
-    # Activated flames have saturated blue pixels even where the map is dark.
-    h, s, v = cv2.split(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
-    return np.uint8((h >= 90) & (h <= 119) & (s >= 111) & (v >= 147)) * 255
 
 
 def adventure_map(nav, frame):
@@ -106,7 +101,10 @@ class Waypoints:
                     hits.append((score, cx + left, cy + top))
                     cv2.rectangle(scores, (px - 32, py - 32), (px + 32, py + 32), 0, -1)
         result = []
+        close = tracking_banner_close(frame)
         for score, x, y in sorted(hits, reverse=True):
+            if close and math.hypot(x - close[0], y - close[1]) <= 33:
+                continue
             if all(math.hypot(x - ox, y - oy) > 40 for _, ox, oy in result):
                 result.append((round(score, 3), x, y))
         return result
@@ -170,6 +168,8 @@ class MapEscape:
         repeats = 0
         for attempt in range(9):
             scene = self.nav.scene(frame)
+            if scene == "unknown" and keep_resource_tracking_button(frame):
+                return frame, "cancel_resource_tracking"
             if scene in {
                 "waypoint_details",
                 "resource_details",
@@ -225,6 +225,8 @@ class MapEscape:
         if scene is None:
             scene = self.nav.scene(frame)
         selected_name = None
+        preview = None
+        opened_preview = False
         other_nodes = False
         if scene == "map_overlap":
             for attempt in range(2):
@@ -238,6 +240,14 @@ class MapEscape:
                 ]
                 if candidates:
                     break
+                previews = [row for row in rows if row.kind == "waypoint_preview"]
+                if len(previews) == 1:
+                    current = previews[0]
+                    if preview and math.dist(current.xy, preview.xy) <= 6:
+                        candidates = [current]
+                        opened_preview = True
+                        break
+                    preview = current
                 if rows and all(row.label and row.kind != "unknown" for row in rows):
                     break
                 if attempt == 0:
@@ -251,16 +261,25 @@ class MapEscape:
                     row.label and row.kind != "unknown" for row in rows
                 )
             choice = candidates[0]
-            selected_name = waypoint_key(choice.label)
+            selected_name = waypoint_key(choice.label) if choice.label else None
             other_nodes = len(candidates) > 1 or any(
-                row.kind == "unknown" for row in rows
+                row != choice and row.kind in {"unknown", "waypoint_preview"}
+                for row in rows
             )
             self.nav.click(*choice.xy)
             frame, scene = self.selection_frame(self.g.frame(), leaving="map_overlap")
 
+        if scene == "cancel_resource_tracking":
+            button = keep_resource_tracking_button(frame)
+            fresh = self.g.frame()
+            if not button or keep_resource_tracking_button(fresh) != button:
+                raise SceneUnavailable("取消采集物追踪弹窗发生变化，暂缓选点")
+            self.nav.click(*button)
+            self.free_map(self.g.frame())
+            self.log("已关闭取消追踪提示，保留当前采集物，继续核对其他星脉。")
+            return None, True
         if scene in {"map_pin_editor", "map_place_details"}:
-            self.nav.press("ESC")
-            self.nav.wait({"map", "map_overlap"})
+            self.nav.dismiss_pin_selection(scene)
             return None, False
         if scene == "waypoint_details":
             details = waypoint_details(self.nav, frame)
@@ -269,6 +288,27 @@ class MapEscape:
                 return None, False
             name, button = details
             key = waypoint_key(name)
+            if opened_preview:
+                # The row only identified a node icon. Two detail frames must
+                # agree on its full name and travel control before it can be used.
+                self.g.sleep(0.18)
+                fresh = self.g.frame()
+                repeated = (
+                    waypoint_details(self.nav, fresh)
+                    if self.nav.scene(fresh) == "waypoint_details"
+                    else None
+                )
+                if (
+                    not COMPLETE_NODE.fullmatch(name)
+                    or not repeated
+                    or waypoint_key(repeated[0]) != key
+                    or not button
+                    or not repeated[1]
+                    or math.dist(button, repeated[1]) > 6
+                ):
+                    self.nav.go("map")
+                    return None, False
+                button = repeated[1]
             if selected_name and selected_name != key:
                 self.nav.go("map")
                 return None, False
@@ -285,7 +325,12 @@ class MapEscape:
         if scene in {"map", "map_overlap", "resource_details"}:
             if scene != "map":
                 self.nav.go("map")
-            return None, scene == "resource_details" and selected_name is None
+            return (
+                None,
+                scene == "resource_details"
+                and selected_name is None
+                and not opened_preview,
+            )
         raise SceneUnavailable(
             f"点选地图标记后未能确认节点详情或冒险地图，当前 {scene}"
         )
@@ -376,6 +421,10 @@ class MapEscape:
                     exhausted = False
             if zoom < 3:
                 self.g.scroll(1280, 720, -2)
+        # All four zoom levels were inspected on the map. Return through its
+        # verified exit before the gatherer defers this route and starts waiting.
+        self.nav.go("world")
+        self.log("四档星脉搜索结束，已退出冒险地图并核实大世界。")
         if exhausted:
             raise NoAlternativeWaypoint(
                 "四档地图均已查看，当前路线没有其他可用的星脉传送点"

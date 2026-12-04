@@ -27,7 +27,8 @@ FACILITY_BOXES = {
     "ranch_head": (2040, 1341, 2180, 1388),
     "ranch_collect": (1798, 1171, 1940, 1224),
 }
-PRODUCT = ((1683, 272, 1931, 325), False)
+# Include the full seventh glyph before the angled product card begins.
+PRODUCT = ((1684, 274, 1943, 324), False)
 STOCK = ((1823, 325, 1910, 369), False)
 UNITS = ((1917, 1084, 1991, 1132), False)
 INGREDIENTS = [(1732, 482), (1800, 622), (1990, 656), (2150, 644)]
@@ -86,6 +87,16 @@ class RecipeEntryMoved(Unavailable):
     """The cached entry could not open the recipe before starting production."""
 
 
+class WorkshopQueued(Exception):
+    """An order can yield the input loop because the workshop queue is occupied."""
+
+    def __init__(self, item, seconds=None, *, started=False, reason=None):
+        self.item = item
+        self.seconds = seconds
+        self.started = started
+        super().__init__(reason or (f"{item} 已排产" if started else f"{item} 所在工坊队列进行中"))
+
+
 class FieldSource(Unavailable):
     def __init__(self, item):
         self.item = item
@@ -138,6 +149,8 @@ class Facility:
         self.game, self.reader, self.ledger = game, reader, ledger
         self.before_action = before_action
         self.order_recipes = {}
+        self.order_card = None
+        self.queue_icons = None
         self.recipe_unit_costs = {}
         self.field_items = set()
         self.station_items = set()
@@ -425,17 +438,24 @@ class Facility:
         x, y = xy
         if "万" in label or any("万" in text for text in readings):
             area = frame.crop((x - 75, y + 32, x + 75, y + 77))
-            for rendered, _ in Counter(readings).most_common():
-                ratio = compact_ratio(rendered, label)
+            readings.extend(self.ratio_text(frame, xy, t) for t in (152, 164))
+            stable = [
+                text for text, count in Counter(readings).items()
+                if count >= 2 and compact_ratio(text, text) is not None
+            ]
+            if len(stable) != 1:
+                return None
+            ratio = compact_ratio(stable[0], label)
+            if ratio is not None:
+                return ratio
+            for scale in (1, 2, 3):
+                tile = area if scale == 1 else area.resize((area.width * scale, area.height * scale))
+                words = self.reader.ocr.words(tile)
+                raw = "".join(w[0] for w in sorted(words, key=lambda w: w[1]))
+                ratio = compact_ratio(stable[0], raw)
                 if ratio is not None:
                     return ratio
-            words = self.reader.ocr.words(
-                area.resize((area.width * 2, area.height * 2))
-            )
-            raw = "".join(w[0] for w in sorted(words, key=lambda w: w[1]))
-            return next(
-                (v for text in readings if (v := compact_ratio(text, raw))), None
-            )
+            return None
 
         costs = [
             int(m[1]) for text in readings if (m := re.search(r"/([1-9][0-9]*)$", text))
@@ -484,26 +504,32 @@ class Facility:
 
     def confirmed_materials(self, item, stock, units, frame):
         previous = None
+        last_reading = ""
         for attempt in range(4):
             if attempt:
                 self.game.sleep(0.12)
                 frame = self.game.frame()
-            if self.scene(frame) != "production" or self.product(frame) != (
-                item,
-                stock,
-                units,
-            ):
+            scene = self.scene(frame)
+            if scene != "production":
+                last_reading = f"当前界面 {scene}"
+                previous = None
+                continue
+            product = self.product(frame)
+            if product != (item, stock, units):
+                last_reading = f"配方 {product[0]}，库存 {product[1]}，份数 {product[2]}"
                 previous = None
                 continue
             try:
                 ratios = self.materials(frame)
-            except Unavailable:
+            except Unavailable as error:
+                last_reading = str(error)
                 previous = None
                 continue
             if ratios == previous:
                 return frame, ratios
             previous = ratios
-        raise Unavailable(f"{item} 的 {units} 份配方及每项原料数量未能连续核对")
+            last_reading = "，".join(f"{have}/{cost}" for _, (have, cost) in ratios)
+        raise Unavailable(f"{item} 的 {units} 份配方及每项原料数量未能连续核对，最后读到{last_reading}")
 
     def unit_materials(self, item, stock, frame):
         frame, ratios = self.confirmed_materials(item, stock, 1, frame)
@@ -556,6 +582,108 @@ class Facility:
                 frame, "emptyqueue", (i - 1) * 131, 22
             ) and not self.match(frame, "ready", i * 131, 24):
                 return True
+        return False
+
+    def queue_seconds(self, frame):
+        if not isinstance(frame, Image.Image):
+            return None
+        fields = {}
+        for slot in range(4):
+            dy = slot * 131
+            if self.match(frame, "ready", dy, 24):
+                continue
+            if not self.match(frame, "emptyqueue", dy - 131, 22):
+                for index, left in enumerate((429, 432)):
+                    fields[slot, index] = ((left + slot * 4, 798 + dy, 572 + slot * 4, 839 + dy), True)
+        if not fields:
+            return None
+        readings = self.values(frame, fields)
+        durations = []
+        for slot, index in fields:
+            value = readings[slot, index]
+            if index == 0 and value == readings[slot, 1]:
+                match = re.fullmatch(r"(?:(\d{1,2})分)?(\d{1,2})秒", value)
+                if match and int(match[2]) < 60:
+                    durations.append(int(match[1] or 0) * 60 + int(match[2]))
+        return min(durations, default=None)
+
+    def order_slots(self, frame, item):
+        from .workshop_queue import WorkshopQueueIcons, matches_selected_art
+
+        slots = []
+        for i in range(4):
+            if self.match(frame, "emptyqueue", (i - 1) * 131, 22):
+                slots.append(("empty", None))
+                continue
+            if self.queue_icons is None:
+                self.queue_icons = WorkshopQueueIcons(self.ledger)
+            state = "ready" if self.match(frame, "ready", i * 131, 24) else "occupied"
+            name = self.queue_icons.identify(frame, i)
+            if name != item and matches_selected_art(frame, i) and self.product(frame)[0] == item:
+                # An unlearned queue icon can be identified from the artwork
+                # on the card with the exact title. Conflicting identities are
+                # still unsafe for a collection or a second production run.
+                name = item if name is None else None
+            slots.append((state, name))
+        return tuple(slots)
+
+    def new_queue_slot(self, frame, before, slot, item, batches):
+        if self.scene(frame) != "production" or self.product(frame)[0] != item:
+            return False
+        after = self.order_slots(frame, item)
+        for i, (status, name) in enumerate(before):
+            if i == slot:
+                continue
+            # An old batch may finish while the button is being clicked. Its
+            # icon stays in the same row until a separate collection action.
+            if ((after[i][0] == "empty") != (status == "empty") or after[i][1] != name
+                    or (status == "ready" and after[i][0] != "ready")):
+                return False
+        state, name = after[slot]
+        if state == "empty" or (name is not None and name != item):
+            return False
+        # For an unlearned icon, require the new slot's printed batch total in
+        # addition to the exact selected title and the single-slot transition.
+        dx, dy = slot * 4, slot * 131
+        fields = {
+            0: ((393 + dx, 750 + dy, 550 + dx, 802 + dy), True),
+            1: ((397 + dx, 754 + dy, 530 + dx, 804 + dy), True),
+        }
+        quantities = [numeric(text, True) for text in self.values(frame, fields).values()]
+        totals = [q[1] for q in quantities if q and 0 <= q[0] <= q[1]]
+        if any(total != batches for total in totals):
+            return False
+        if name == item or len(totals) == 2:
+            return True
+        from .workshop_queue import matches_selected_art
+        return matches_selected_art(frame, slot)
+
+    def queue_conflict(self, item, slots):
+        for i, (state, name) in enumerate(slots, 1):
+            if state != "empty" and name is None:
+                return f"工坊第 {i} 格货品未能核对，暂缓排产 {item}"
+            if state != "empty" and name == item:
+                return f"工坊第 {i} 格已有 {item}，等待领取"
+        return None
+
+    def recover_queued_craft(self, number, payload, day):
+        before = payload.get("prior_queue")
+        slot = payload.get("queue_slot")
+        if (not isinstance(before, list) or len(before) != 4 or type(slot) is not int
+                or not 0 <= slot < 4 or before[slot] != ["empty", None]):
+            return False
+        item, batches = payload["item"], payload["batches"]
+        confirmed = 0
+        for _ in range(4):
+            frame = self.game.frame()
+            if self.ledger.day != day:
+                return False
+            confirmed = confirmed + 1 if self.new_queue_slot(frame, before, slot, item, batches) else 0
+            if confirmed == 2 and self.ledger.day == day:
+                self.ledger.finish(number, "verified", f"两次核实工坊第 {slot + 1} 格新增 {item} × {batches}")
+                self.queue_icons.learn(item, frame, slot)
+                return True
+            self.game.sleep(0.25)
         return False
 
     def open_source(
@@ -748,6 +876,7 @@ class Facility:
             self.click(*xy)
         deadline = time.monotonic() + 7
         allowed_post_receipt = False
+        frame = None
         while time.monotonic() < deadline:
             frame = self.game.frame()
             receipt = self.nav.home_receipt(frame) if self.nav else None
@@ -772,7 +901,7 @@ class Facility:
                     allowed_post_receipt = True
             if verify(frame):
                 self.ledger.finish(index, "verified", str(meta))
-                return
+                return frame if kind == "craft" else None
             # Receipt pages are dismissed only when their own instruction is visible.
             if collecting:
                 # A still-visible source button is not a reward overlay.
@@ -782,6 +911,15 @@ class Facility:
             else:
                 self.dismiss_reward(frame)
                 self.game.sleep(0.35)
+        if kind == "craft" and "queue_slot" in meta:
+            detail = f"第 {meta['queue_slot'] + 1} 格新增 {meta['item']} × {meta['batches']} 尚未核实"
+            if isinstance(frame, Image.Image):
+                try:
+                    frame.save(ROOT / "data" / "last_workshop_enqueue.png")
+                    detail += "，已保存 data/last_workshop_enqueue.png"
+                except OSError:
+                    pass
+            raise Stopped(f"工坊已点击生产，{detail}（流水 {index}）")
         raise Stopped(f"{kind} 已发送，回执待核对（流水 {index}）")
 
     def trace(self, need):
@@ -1132,18 +1270,29 @@ class Facility:
                             target=target,
                         )
                     continue
-                slot = self.ready(frame)
+                if self.order_card is not None:
+                    slots = self.order_slots(frame, item)
+                    if any(state != "empty" and name is None for state, name in slots):
+                        self.game.sleep(0.3)
+                        other, fresh_stock, _ = self.current_recipe(item)
+                        if fresh_stock != stock:
+                            continue
+                        frame, slots = other, self.order_slots(other, item)
+                    slot = next((i for i, value in enumerate(slots) if value == ("ready", item)), None)
+                    conflict = self.queue_conflict(item, slots)
+                    if slot is None and conflict:
+                        raise WorkshopQueued(item, self.queue_seconds(frame), reason=conflict)
+                else:
+                    slot = self.ready(frame)
                 if slot is not None:
-                    if self.claim_workshop(item, stock, slot) is False:
+                    if self.claim_workshop(item, stock, slot, diagnose=missed_ready >= 2) is False:
                         missed_ready += 1
-                        if missed_ready >= 3:
-                            raise Unavailable(f"{item} 的完成格连续变化，暂缓领取")
                     else:
                         missed_ready = 0
                     waiting_since = None
                     continue
                 missed_ready = 0
-                if self.active(frame):
+                if self.order_card is None and self.active(frame):
                     if waiting_since is None:
                         waiting_since = time.monotonic()
                         task_events.step("等待工坊队列", item, state="等待中")
@@ -1191,20 +1340,49 @@ class Facility:
                     if max_stock != stock or not maximum:
                         raise Unavailable(f"无法确认 {item} 的工坊单批上限")
                     batches = min(remaining, maximum)
-                    self.select_batches(item, stock, batches, maximum, stay=True)
+                    frame = self.select_batches(item, stock, batches, maximum, stay=True)
                 else:
-                    self.select_batches(item, stock, 1, 1, stay=True)
+                    frame = self.select_batches(item, stock, 1, 1, stay=True)
                 check()
+                meta = {"item": item, "batches": batches, "stock_before": stock}
+                if self.order_card is not None:
+                    slots = self.order_slots(frame, item)
+                    free = next((i for i, (state, _) in enumerate(slots) if state == "empty"), None)
+                    conflict = self.queue_conflict(item, slots)
+                    if free is None or conflict:
+                        raise WorkshopQueued(item, self.queue_seconds(frame), reason=conflict or "工坊四格已满")
+                    if any(state != "empty" for state, _ in slots):
+                        frame, bulk = self.confirmed_materials(item, stock, batches, frame)
+                        expected_costs = [(xy, cost * batches) for xy, (_, cost) in ratios]
+                        if ([(xy, cost) for xy, (_, cost) in bulk] != expected_costs
+                                or any(have < cost for _, (have, cost) in bulk)):
+                            raise WorkshopQueued(item, 1, reason=f"{item} 的本批可用原料已变化，重新检查缺口")
+                        if self.order_slots(frame, item) != slots:
+                            raise WorkshopQueued(item, 1, reason="工坊槽位发生变化，返回看板后复核")
+                    meta["order_card"] = self.order_card
+                    meta["queue_slot"] = free
+                    meta["prior_queue"] = slots
+                    confirmed = 0
+
+                    def accepted(f):
+                        nonlocal confirmed
+                        confirmed = confirmed + 1 if self.new_queue_slot(f, slots, free, item, batches) else 0
+                        return confirmed >= 2
+                else:
+                    def accepted(f):
+                        return self.scene(f) == "production" and (self.active(f) or self.ready(f) is not None)
                 task_events.step("开始制作", f"{item} × {batches}")
-                self.do(
-                    "craft",
-                    {"item": item, "batches": batches, "stock_before": stock},
-                    (2096, 1205),
-                    lambda f: (
-                        self.scene(f) == "production"
-                        and (self.active(f) or self.ready(f) is not None)
-                    ),
+                check()
+                queued_frame = self.do(
+                    "craft", meta, (2096, 1205), accepted,
                 )
+                if self.order_card is not None:
+                    if self.queue_icons is not None and queued_frame is not None:
+                        self.queue_icons.learn(item, queued_frame, free)
+                    ready_now = queued_frame is not None and self.match(queued_frame, "ready", free * 131, 24)
+                    delay = 0 if ready_now else self.queue_seconds(queued_frame)
+                    raise WorkshopQueued(item, delay, started=True,
+                                         reason=f"工坊第 {free + 1} 格已排产 {item} × {batches}")
                 log(f"{item} 已排产 {batches} 份，留在工坊等待。", flush=True)
 
         check()
@@ -1295,60 +1473,152 @@ class Facility:
 
     def current_recipe(self, item, *, stable=False):
         previous = None
+        observed = "尚未进入工坊"
+        last_production_frame = None
         for _ in range(6):
             frame = self.game.frame()
-            if self.scene(frame) == "production":
+            scene = self.scene(frame)
+            if scene == "production":
+                last_production_frame = frame
                 name, stock, units = self.product(frame)
+                observed = f"配方「{name or '未识别'}」，库存 {stock}，份数 {units}"
                 if name == item and stock is not None and units is not None:
                     if not stable or previous == (stock, units):
                         return frame, stock, units
                     previous = stock, units
                 else:
                     previous = None
+            else:
+                observed = f"当前界面 {scene}"
+                previous = None
             self.game.sleep(0.3)
-        raise Unavailable(f"未能核对当前工坊配方 {item}、库存和份数")
+        if isinstance(last_production_frame, Image.Image):
+            filename = "last_workshop_recipe_" + re.sub(r"[^\w-]", "_", item)[:48] + ".png"
+            try:
+                last_production_frame.save(ROOT / "data" / filename)
+                observed += f"，工坊截图已保存到 data/{filename}"
+            except OSError as error:
+                observed += f"，保存工坊截图失败（{error}）"
+        raise Unavailable(f"未能核对当前工坊配方 {item}、库存和份数。最后读到{observed}")
 
-    def claim_workshop(self, item, stock, slot):
-        dy = slot * 131
-        self.game.sleep(0.3)
-        current = self.game.frame()
-        if self.scene(current) != "production":
-            raise Stopped("领取前工坊页面已切换")
-        if self.product(current)[:2] != (item, stock) or not self.match(
-            current, "ready", dy, 24
-        ):
+    def completed_workshop_row(self, frame, item, slot):
+        row, _ = self.read_workshop_claim_row(frame, item, slot)
+        return row
+
+    def read_workshop_claim_row(self, frame, item, slot):
+        from .workshop_queue import claim_basket
+
+        state, name = self.order_slots(frame, item)[slot]
+        if (state, name) != ("ready", item):
+            return None, f"完成格状态 {state}，货品 {name or '未识别'}"
+        button = claim_basket(frame, slot)
+        if button is None:
+            return None, "未识别到完成格上的领取篮子"
+        # The small printed fraction sits above a dotted line. Different
+        # widths keep the dots from joining the final digit on short fractions.
+        dx, dy = slot * 4, slot * 131
+        boxes = ((393, 758, 562, 792), (397, 754, 562, 792),
+                 (393, 748, 535, 792), (397, 757, 536, 791))
+        fields = {i: ((x + dx, y + dy, r + dx, b + dy), True)
+                  for i, (x, y, r, b) in enumerate(boxes)}
+        amounts = []
+        readings = tuple(self.values(frame, fields).values())
+        for value in readings:
+            fraction = re.fullmatch(r"([1-9][0-9]{0,3})/\1", value)
+            if fraction:
+                amounts.append(int(fraction[1]))
+        if len(amounts) >= 2 and len(set(amounts)) == 1:
+            return (amounts[0], button), None
+        return None, f"完成份数未得到一致的双读，原始读数 {readings}"
+
+    def workshop_claim_state(self, frame, item, slot, before, target):
+        if self.scene(frame) != "production":
+            return None
+        name, stock, _ = self.product(frame)
+        if name != item:
+            return None
+        if stock == target:
+            state, remaining = self.order_slots(frame, item)[slot]
+            if state == "empty" or (remaining is not None and remaining != item):
+                return "verified"
+        if stock == before:
+            row = self.completed_workshop_row(frame, item, slot)
+            if row and before + row[0] == target:
+                return "still_ready"
+        return None
+
+    def recover_workshop_claim(self, number, payload, day):
+        item, slot, before = (payload.get(k) for k in ("item", "slot", "stock_before"))
+        if (day != self.ledger.day or not item or type(slot) is not int
+                or not 0 <= slot < 4 or type(before) is not int or before < 0):
+            return False
+        units = payload.get("ready_units")
+        if units is None:
+            target = self.ledger.workshop_claim_target(number, day, item, slot)
+        elif type(units) is int and units > 0:
+            target = before + units
+        else:
+            return False
+        if target is None or target <= before:
             return False
         previous = None
+        for _ in range(4):
+            state = self.workshop_claim_state(self.game.frame(), item, slot, before, target)
+            if self.ledger.day != day:
+                return False
+            if state and state == previous:
+                if state == "verified":
+                    self.ledger.finish(number, "verified", f"两次核实 {item} 库存 {before} → {target}、原完成格已领取")
+                    return True
+                # Only the old text-coordinate receipt is eligible for one
+                # fresh attempt via the visible basket during normal orders.
+                if units is None:
+                    self.ledger.finish(number, "cancelled", f"两次核实第 {slot + 1} 格仍有 {target - before} 份 {item} 可领取，库存仍为 {before}，旧点击未生效")
+                    return True
+                return False
+            previous = state
+            self.game.sleep(0.3)
+        return False
+
+    def claim_workshop(self, item, stock, slot, *, diagnose=False):
+        previous = None
+        for _ in range(2):
+            current = self.game.frame()
+            if self.scene(current) != "production":
+                raise Stopped("领取前工坊页面已切换")
+            name, current_stock, _ = self.product(current)
+            if (name, current_stock) != (item, stock):
+                problem = f"当前配方 {name or '未识别'}，库存 {current_stock}，预计库存 {stock}"
+            else:
+                row, problem = self.read_workshop_claim_row(current, item, slot)
+                if row and previous and row[0] != previous[0]:
+                    problem = f"完成份数从 {previous[0]} 变为 {row[0]}"
+            if problem:
+                if diagnose:
+                    detail = f"{item} 第 {slot + 1} 格暂缓领取，{problem}"
+                    path = self.ledger.base / "last_workshop_claim.png"
+                    try:
+                        current.save(path)
+                        detail += f"，现场截图 {path.name}"
+                    except OSError as error:
+                        detail += f"，截图保存失败（{error}）"
+                    raise Unavailable(detail)
+                return False
+            if previous is None:
+                self.game.sleep(0.3)
+            previous = row
+        units, button = row
+        target = stock + units
+        seen = False
 
         def claimed(frame):
-            nonlocal previous
-            if self.scene(frame) != "production":
-                previous = None
-                return False
-            name, after, _ = self.product(frame)
-            matching = (
-                name == item
-                and after is not None
-                and (
-                    after > stock
-                    or (
-                        after == stock and self.match(frame, "emptyqueue", dy - 131, 22)
-                    )
-                )
-            )
-            if not matching:
-                previous = None
-                return False
-            stable = previous == after
-            previous = after
-            return stable
+            nonlocal seen
+            valid = self.workshop_claim_state(frame, item, slot, stock, target) == "verified"
+            confirmed = valid and seen
+            seen = valid
+            return confirmed
 
-        self.do(
-            "claim",
-            dict(item=item, stock_before=stock, slot=slot),
-            (466 + 4 * slot, 819 + dy),
-            claimed,
-        )
+        self.do("claim", dict(item=item, stock_before=stock, slot=slot, ready_units=units), button, claimed)
         return True
 
     def station_name(self, frame, scene):

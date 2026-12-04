@@ -3,7 +3,7 @@ from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from merchant.facility import Facility, FieldSource, SourceEmpty, Unavailable
+from merchant.facility import Facility, FieldSource, SourceEmpty, Unavailable, WorkshopQueued
 from merchant.task_events import record_steps
 
 
@@ -102,7 +102,7 @@ class WorkshopTarget(unittest.TestCase):
         self.waiting[item] = n
         self.moves.append(("craft", item, n))
 
-    def claim(self, item, before, slot):
+    def claim(self, item, before, slot, *, diagnose=False):
         self.assertEqual(slot, 0)
         self.stock[item] += self.waiting.pop(item)
         self.moves.append(("claim", item, self.stock[item] - before))
@@ -128,6 +128,81 @@ class WorkshopTarget(unittest.TestCase):
             log=Mock(),
             **kwargs,
         )
+
+    def test_order_resumes_nested_workshop_from_live_stock_without_duplicate_crafts(self):
+        self.fac.order_card = "木鼓委托"
+        def slots(frame, item):
+            filled = tuple(("ready", name) for name in self.waiting)
+            return filled + (("empty", None),) * (4 - len(filled))
+        self.fac.order_slots = slots
+        for queued in ("软木板", "森镜木鼓"):
+            with self.assertRaises(WorkshopQueued) as raised:
+                self.supply("森镜木鼓", 29)
+            self.assertTrue(raised.exception.started)
+            self.assertEqual(raised.exception.item, queued)
+            self.assertEqual(self.fac.do.call_args.args[1]["order_card"], "木鼓委托")
+            self.selected = ""
+        self.assertEqual(self.supply("森镜木鼓", 29)["after"], 29)
+        self.assertEqual([action for action in self.moves if action[0] == "craft"], [
+            ("craft", "软木板", 45), ("craft", "森镜木鼓", 9),
+        ])
+
+    def test_order_leaves_occupied_workshop_and_rechecks_before_sending_craft(self):
+        self.fac.order_card = "月麻布委托"
+        self.stock["月麻"] = 999
+        empty = (("empty", None),) * 4
+        occupied = (("occupied", "月麻布"),) + empty[1:]
+        full = (("occupied", "软木板"), ("occupied", "硬木板"), ("ready", "轻羽冠"), ("occupied", "软木"))
+        for stages in ([occupied], [empty, occupied], [full, full]):
+            with self.subTest(stages=stages):
+                self.fac.order_slots = Mock(side_effect=stages)
+                with self.assertRaises(WorkshopQueued) as raised:
+                    self.supply("月麻布", 30)
+                self.assertFalse(raised.exception.started)
+                self.fac.do.assert_not_called()
+
+    def test_order_defers_when_same_slot_is_unidentified_on_two_reads(self):
+        self.fac.order_card = "月麻布委托"
+        self.stock["月麻"] = 999
+        slots = (("occupied", None),) + (("empty", None),) * 3
+        self.fac.order_slots = Mock(side_effect=[slots, slots])
+        with self.assertRaisesRegex(WorkshopQueued, "工坊第 1 格货品未能核对，暂缓排产 月麻布") as result:
+            self.supply("月麻布", 30)
+        self.assertEqual(self.fac.order_slots.call_count, 2)
+        self.assertFalse(result.exception.started)
+        self.fac.claim_workshop.assert_not_called()
+        self.fac.do.assert_not_called()
+
+    def test_distinct_order_can_use_an_empty_slot_in_the_same_workshop(self):
+        self.fac.order_card = "月麻布委托"
+        self.stock["月麻"] = 999
+        slots = (("occupied", "软木板"),) + (("empty", None),) * 3
+        self.fac.order_slots = Mock(return_value=slots)
+        measured = self.fac.confirmed_materials
+        def preview(item, stock, units, frame):
+            if units == 1:
+                return measured(item, stock, units, frame)
+            return frame, [((1732, 482), (999, 3 * units))]
+        self.fac.confirmed_materials = preview
+        with self.assertRaises(WorkshopQueued) as result:
+            self.supply("月麻布", 30)
+        self.assertTrue(result.exception.started)
+        self.assertEqual(self.fac.do.call_args.args[1]["queue_slot"], 1)
+        self.assertEqual(self.fac.do.call_args.args[1]["prior_queue"], slots)
+
+    def test_other_order_reserving_ingredients_cannot_authorize_a_new_slot(self):
+        self.fac.order_card = "月麻布委托"
+        self.stock["月麻"] = 999
+        self.fac.order_slots = Mock(return_value=(("occupied", "软木板"),) + (("empty", None),) * 3)
+        measured = self.fac.confirmed_materials
+        def changed(item, stock, units, frame):
+            if units == 1:
+                return measured(item, stock, units, frame)
+            return frame, [((1732, 482), (10, 60))]
+        self.fac.confirmed_materials = changed
+        with self.assertRaisesRegex(WorkshopQueued, "原料已变化"):
+            self.supply("月麻布", 30)
+        self.fac.do.assert_not_called()
 
     def test_existing_queue_already_covers_the_entire_shortage(self):
         self.waiting["森镜木鼓"] = 9

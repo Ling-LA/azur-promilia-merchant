@@ -1,4 +1,4 @@
-"""Native multi-selection controls for gathering and cooking."""
+"""Native searchable multi-selection controls for named game items."""
 
 from contextlib import closing
 import sqlite3
@@ -6,6 +6,8 @@ import tkinter as tk
 from tkinter import ttk
 
 from .gather_catalogue import CATALOGUE_MATERIALS, catalogue_names
+from .item_names import split_names
+from .sale_categories import SALE_CATALOGUE, sale_category
 from .ui_widgets import GREEN, INK, LINE, MUTED, PAPER, WHITE, button, font, label
 from .vision import ROOT
 
@@ -32,12 +34,21 @@ def material_choices(database=None):
     return (*CATALOGUE_MATERIALS, *extra)
 
 
-def split_names(value):
-    return list(
-        dict.fromkeys(
-            name.strip() for name in value.replace("，", ",").split(",") if name.strip()
-        )
-    )
+def sale_choices(database=None):
+    database = ROOT / "data/merchant.sqlite" if database is None else database
+    names = set(SALE_CATALOGUE)
+    if database.is_file():
+        try:
+            uri = database.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+                names.update(
+                    name.strip() for (name,) in db.execute(
+                        "SELECT DISTINCT name FROM quotes WHERE price > 0"
+                    ) if isinstance(name, str) and sale_category(name.strip())
+                )
+        except sqlite3.Error:
+            pass
+    return tuple(sorted(names))
 
 
 class ChoiceField(tk.Frame):
@@ -51,6 +62,7 @@ class ChoiceField(tk.Frame):
         require_selection=None,
         annotations=None,
         hint="",
+        editable=False,
     ):
         super().__init__(parent, bg=WHITE)
         self.target, self.title, self.choices = target, title, choices
@@ -61,22 +73,24 @@ class ChoiceField(tk.Frame):
         self.preview = tk.Entry(
             self,
             textvariable=target,
-            state="readonly",
+            state="normal" if editable else "readonly",
+            bg=WHITE,
             readonlybackground="#F6F8FB",
             fg=INK,
             relief="flat",
             highlightthickness=1,
             highlightbackground=LINE,
             highlightcolor=GREEN,
-            cursor="hand2",
+            cursor="xterm" if editable else "hand2",
             font=font(14),
             width=4,
         )
         self.preview.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
         self.choose = button(self, "选择", self.open, compact=True)
         self.choose.grid(row=0, column=1)
-        for sequence in ("<Button-1>", "<space>", "<Return>", "<Down>"):
-            self.preview.bind(sequence, self.open)
+        if not editable:
+            for sequence in ("<Button-1>", "<space>", "<Return>", "<Down>"):
+                self.preview.bind(sequence, self.open)
 
     def open(self, _event=None):
         if self.dialog is not None and self.dialog.winfo_exists():

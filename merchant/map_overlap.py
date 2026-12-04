@@ -1,12 +1,48 @@
 """Read the stacked selection rows over an adventure map."""
 
 from dataclasses import dataclass
+from functools import cache
 from math import ceil, floor, gcd
 import re
 
 import cv2
 import numpy as np
 from PIL import Image, ImageFilter
+
+from .vision import ASSETS
+
+COMPLETE_NODE = re.compile(r"[\u3400-\u9fff]+[·．。•.,，]?(?:星脉节点|简易节点)")
+
+
+def blue_core(rgb):
+    # Activated nodes retain their saturated blue core on both the map and menu.
+    h, s, v = cv2.split(cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV))
+    return np.uint8((h >= 90) & (h <= 119) & (s >= 111) & (v >= 147)) * 255
+
+
+@cache
+def menu_node_core():
+    with np.load(ASSETS / "waypoints.npz") as data:
+        mask = blue_core(data["leaf"])
+    x, y, width, height = cv2.boundingRect(mask)
+    # The icon in the white menu strip is half the map marker's size.
+    return cv2.resize(
+        mask[y : y + height, x : x + width],
+        None,
+        fx=0.5,
+        fy=0.5,
+        interpolation=cv2.INTER_NEAREST,
+    )
+
+
+def has_menu_node_icon(frame, icon):
+    left, top, _, _ = icon
+    # Ignore the map behind the strip and the edge of the following label.
+    core = blue_core(
+        np.array(frame.crop((left + 20, top + 6, left + 67, top + 53)).convert("RGB"))
+    )
+    scores = cv2.matchTemplate(core, menu_node_core(), cv2.TM_CCORR_NORMED)
+    return scores.max() >= 0.77
 
 
 @dataclass(frozen=True)
@@ -138,9 +174,7 @@ def compressed_waypoint(nav, grid):
         text = "".join(w[0] for w in nav.r.ocr.words(mask)).strip(
             " 《》【】[]「」,，。"
         )
-        if not re.fullmatch(
-            r"[\u3400-\u9fff]+[·．。•.,，]?(?:星脉节点|简易节点)", text
-        ):
+        if not COMPLETE_NODE.fullmatch(text):
             return None
         names.append(re.sub(r"[．。•.,，]", "·", text))
     return names[0] if names[0] == names[1] else None
@@ -205,10 +239,13 @@ def overlap_rows(frame, nav=None, *, item=None):
         kind = "unknown"
         if nav is not None:
             label = read_label(nav, full, left, cy, frame)
-            if label and label.endswith(("星脉节点", "简易节点")):
+            if label and COMPLETE_NODE.fullmatch(label):
                 label = re.sub(r"[．。•.,，]", "·", label)
                 kind = "waypoint"
             elif label in names:
                 kind = "resource"
+            elif has_menu_node_icon(full, icon):
+                # An icon can open a detail view but cannot supply a place name.
+                kind, label = "waypoint_preview", None
         rows.append(OverlapRow((left + 136, cy), icon, label, kind))
     return tuple(rows)

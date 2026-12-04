@@ -20,6 +20,7 @@ _TAGS = {
 _DISTANCE = re.compile(
     r"^(\S+)\s+(\d+|\?)\s*米，水平\s*[+-]?\d+，垂直\s*[+-]?\d+[。.]?$"
 )
+_WINDOW_PROBE = re.compile(r'wm_null\s+\{\s*"responsive"\s*:\s*(true|false)\s*\}')
 _QUOTED = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' """, re.X)
 _ARRAY_START = re.compile(r"""^\[\s*(?:$|[\]"'{\[\d-]|true\b|false\b|null\b)""")
 _FRAGMENT = re.compile(r"""^(?:[{}\],"'\[]|(?:true|false|null|-?\d+(?:\.\d+)?),?$)""")
@@ -78,6 +79,13 @@ def _summaries(report, command):
         else:
             yield "成功", "核对库存", f"{item} 库存 {before} → {after}。"
         return
+    if command == "gather" and isinstance(item, str) and points is not None:
+        detail = f"{item} 累计已核实 {points} 个采集点。"
+        batch = report.get("resumed_batch")
+        if isinstance(batch, dict) and (gain := _number(batch, "collected")) is not None:
+            detail += f"切回游戏后这一批净增 {gain} 件。"
+        yield "成功", "采集结果", detail
+        return
     quotes, sold = _number(report, "quotes"), _number(report, "sold")
     if quotes is not None or sold is not None:
         parts = []
@@ -126,7 +134,21 @@ def _summaries(report, command):
         yield state, "家园补餐", "，".join(parts) + "。"
         return
     if command == "pending" and _number(report, "id") is not None:
-        yield "等待", "核对流水", f"第 {report['id']} 笔操作仍待核对。"
+        detail = f"第 {report['id']} 笔操作仍待核对。"
+        if report.get("kind") == "sell":
+            payload = report.get("payload")
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except ValueError:
+                    payload = None
+            if isinstance(payload, dict) and (total := _number(payload, "total")) is not None:
+                detail += f"出售{payload.get('name') or '货品'}，应收 {total}。"
+                for key, label in (("week", "本周收入"), ("balance", "余额")):
+                    before = _number(payload, key)
+                    if before is not None:
+                        detail += f"{label} {before} → {before + total}。"
+        yield "等待", "核对流水", detail
         return
     if type(report.get("prompt")) is bool:
         detail = "已到达交互范围" if report["prompt"] else "已接近采集点"
@@ -142,6 +164,9 @@ def _summaries(report, command):
         for key in ("劳作管理", "牧场管理"):
             area = dispatch.get(key)
             if isinstance(area, dict):
+                if isinstance(area.get("skipped"), str):
+                    yield "跳过", key, area["skipped"]
+                    continue
                 used, total, assigned = (
                     _number(area, k) for k in ("occupied", "capacity", "assigned")
                 )
@@ -163,6 +188,7 @@ class LogPresenter:
         self._depth = self._size = 0
         self._walking_item = ""
         self._last_report = ""
+        self._window_responsive = None
         self.state = ""
 
     def _row(self, entry, state, action, detail, tag=None):
@@ -236,6 +262,25 @@ class LogPresenter:
             self._size = self._depth = 0
         if text.startswith("@step "):
             return self._event(entry, text[6:])
+        if probe := _WINDOW_PROBE.fullmatch(text):
+            responsive = probe[1] == "true"
+            if responsive and self._window_responsive is True:
+                return ()
+            if not responsive:
+                detail = "本次窗口响应检查超时。"
+            elif self._window_responsive is False:
+                detail = "游戏窗口已恢复响应。"
+            else:
+                detail = "游戏窗口响应正常。"
+            self._window_responsive = responsive
+            action = "窗口响应检查"
+            detail += "接单和采集进度请以游戏回执为准。"
+            if self.command == "minimized-soak":
+                self._set_activity("后台窗口监测", detail)
+            return (
+                StepLine(entry.time, entry.observed, "监测", action, detail,
+                         "info" if responsive else "warning"),
+            )
         if self._depth or text.startswith("{") or _ARRAY_START.match(text):
             report = self._report(text)
             if report is None:

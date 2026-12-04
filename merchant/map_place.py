@@ -1,8 +1,26 @@
 """Recognise an open adventure-map information panel without choosing its action."""
 
+import cv2
 import numpy as np
 
 from .window import normalize_frame
+
+
+def empty_terrain_point(before, after):
+    """Find an unmarked patch, away from the info sheet, HUD and map footer."""
+    box = (600, 330, 1500, 1040)
+    a, b = (np.asarray(frame.crop(box).convert("RGB")) for frame in (before, after))
+    radius = 26
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    low = cv2.erode(np.minimum(a, b), kernel)
+    high = cv2.dilate(np.maximum(a, b), kernel)
+    contrast = (high - low).max(axis=2)
+    contrast[(high.max(axis=2) < 28) | (low.min(axis=2) > 238)] = 255
+    interior = contrast[radius:-radius, radius:-radius]
+    score, _, (x, y), _ = cv2.minMaxLoc(interior)
+    if score <= 64:
+        return box[0] + radius + x, box[1] + radius + y
+    return None
 
 
 def _gray(frame, box):

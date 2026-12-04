@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,55 +13,95 @@ from uuid import uuid4
 
 import merchant_ui
 from merchant.food_recipes import KNOWN_FOOD_RECIPES, configured_recipes
+from merchant.sale_categories import SALE_CATALOGUE, sale_category
 from merchant.ui_materials import (
     CATALOGUE_MATERIALS,
     ChoiceField,
     material_choices,
+    sale_choices,
     split_names,
 )
 from merchant_ui import task_arguments
 
 
 class ChoiceSources(unittest.TestCase):
+    def test_sale_catalogue_matches_all_exchange_names_and_reads_local_history_without_writes(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "merchant.sqlite"
+            names = sale_choices(path)
+            self.assertFalse(path.exists())
+            # Digest of the sorted localized names for every itemId with a positive
+            # price in the CN 1.0.1 home_exchange_item table (independent of this code).
+            self.assertEqual(len(names), 404)
+            self.assertEqual(
+                hashlib.sha256("\n".join(names).encode()).hexdigest(),
+                "b909ffaed75b3c495f7104cd41ddcb9225495216cbd40f999ea6d5bb3c7c52a6",
+            )
+            for name, group in (
+                ("臻品蜂蜜松饼", "sell_dishes"), ("臻品金麦奶早餐", "sell_dishes"),
+                ("白银", "sell_minerals"), ("空铁锭", "sell_minerals"),
+                ("云棉布", "sell_raw_materials"), ("旋转小马音乐盒", "sell_crafts"),
+            ):
+                self.assertEqual(SALE_CATALOGUE[name], group)
+                self.assertEqual(sale_category(name), group)
+            db = sqlite3.connect(path)
+            with db:
+                db.execute("CREATE TABLE quotes(name TEXT, price INTEGER, qty INTEGER)")
+                db.executemany("INSERT INTO quotes VALUES(?, ?, ?)", [
+                    ("兽肉", 2, 0), ("白银", 4, 0), ("品派派", 41, 12), ("泞石", 0, 0),
+                ])
+            db.close()
+            before = path.read_bytes()
+            self.assertEqual(set(sale_choices(path)) - set(names), {"兽肉"})
+            self.assertEqual(path.read_bytes(), before)
+
     @unittest.skipUnless(sys.platform == "win32", "Windows 原生桌面回放")
     def test_click_and_keyboard_open_choose_accept_and_cancel(self):
         # A mapped window is required for Tk key events. Use another desktop
         # in a child process so neither the mouse nor focus affects the user.
-        if "MERCHANT_PRIVATE_CHOICE_TEST" not in os.environ:
-            child = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "unittest",
-                    f"tests.test_ui_choices.{type(self).__name__}.{self._testMethodName}",
-                ],
-                env={**os.environ, "MERCHANT_PRIVATE_CHOICE_TEST": "1"},
-                cwd=Path(__file__).resolve().parents[1],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
-            return
-        import ctypes as ct
+        import win32api
+        import win32con
+        import win32event
+        import win32gui
+        import win32process
+        import win32service
 
-        user = ct.WinDLL("user32", use_last_error=True)
-        user.CreateDesktopW.argtypes = (
-            ct.c_wchar_p,
-            ct.c_void_p,
-            ct.c_void_p,
-            ct.c_uint32,
-            ct.c_uint32,
-            ct.c_void_p,
-        )
-        user.CreateDesktopW.restype = ct.c_void_p
-        user.SetThreadDesktop.argtypes = (ct.c_void_p,)
-        desktop = user.CreateDesktopW(
-            "choice-" + uuid4().hex, None, None, 0, 0x10000000, None
-        )
-        if not desktop or not user.SetThreadDesktop(desktop):
-            raise ct.WinError(ct.get_last_error())
+        expected = os.environ.get("MERCHANT_PRIVATE_CHOICE_TEST")
+        if not expected:
+            # COM can create a hidden window as merchant_ui is imported.
+            # Attach the child before any imports can bind its initial thread.
+            expected = "choice-" + uuid4().hex
+            desktop = win32service.CreateDesktop(expected, 0, 0x000F01FF, None)
+            try:
+                startup = win32process.STARTUPINFO()
+                startup.lpDesktop = expected
+                case = f"tests.test_ui_choices.{type(self).__name__}.{self._testMethodName}"
+                with TemporaryDirectory() as temp:
+                    log = Path(temp) / "result.txt"
+                    command = subprocess.list2cmdline([
+                        sys.executable, "-c",
+                        "import sys,unittest; sys.stderr=open(sys.argv.pop(1),'w',encoding='utf-8'); unittest.main(module=None)",
+                        str(log), case,
+                    ])
+                    proc, thread, _, _ = win32process.CreateProcess(
+                        sys.executable, command, None, None, False, subprocess.CREATE_NO_WINDOW,
+                        {**os.environ, "MERCHANT_PRIVATE_CHOICE_TEST": expected},
+                        str(Path(__file__).resolve().parents[1]), startup,
+                    )
+                    thread.Close()
+                    try:
+                        if win32event.WaitForSingleObject(proc, 15000) != win32event.WAIT_OBJECT_0:
+                            win32api.TerminateProcess(proc, 1)
+                            win32event.WaitForSingleObject(proc, 5000)
+                            self.fail("私有桌面的选择器测试超时")
+                        self.assertEqual(win32process.GetExitCodeProcess(proc), 0, log.read_text(encoding="utf-8"))
+                    finally:
+                        proc.Close()
+            finally:
+                desktop.CloseDesktop()
+            return
+        actual = win32service.GetThreadDesktop(win32api.GetCurrentThreadId())
+        self.assertEqual(win32service.GetUserObjectInformation(actual, win32service.UOI_NAME), expected)
         root = tk.Tk()
         self.addCleanup(root.destroy)
         target = tk.StringVar(root, "旧材料")
@@ -112,6 +153,45 @@ class ChoiceSources(unittest.TestCase):
         root.update()
         self.assertFalse(dialog.winfo_exists())
         self.assertEqual(split_names(target.get()), ["旧材料", "月麻", "红果"])
+
+        goods = tk.StringVar(root, "月麻，硬木")
+        sale = ChoiceField(root, goods, "仅售商品", lambda: ("月麻", "硬木", "白银"), editable=True)
+        sale.pack(fill="x")
+        entry = sale.preview
+        entry.configure(width=25)
+        root.update()
+        click(entry)
+        self.assertIsNone(sale.dialog)
+        self.assertIs(root.focus_get(), entry)
+        x, y, _, height = entry.tk.call(entry._w, "bbox", 3)
+        entry.event_generate("<ButtonPress-1>", x=x + 1, y=y + height // 2, time=10000)
+        entry.event_generate("<ButtonRelease-1>", x=x + 1, y=y + height // 2, time=10010)
+        self.assertEqual(entry.index("insert"), 3)
+        entry.event_generate("<KeyPress-a>")
+        root.update()
+        self.assertEqual(entry.get(), "月麻，a硬木")
+        win32gui.SendMessage(entry.winfo_id(), win32con.WM_CHAR, ord("铜"), 1)
+        root.update()
+        self.assertEqual(goods.get(), "月麻，a铜硬木")
+        # Exercise the normal Tk paste binding without replacing the user's Windows clipboard.
+        root.tk.call("rename", "::tk::GetSelection", "::tk::OriginalGetSelection")
+        try:
+            root.tk.call("proc", "::tk::GetSelection", "w selection", "return 白银，")
+            entry.event_generate("<<Paste>>")
+            root.update()
+        finally:
+            root.tk.call("rename", "::tk::GetSelection", "")
+            root.tk.call("rename", "::tk::OriginalGetSelection", "::tk::GetSelection")
+        self.assertEqual(goods.get(), "月麻，a铜白银，硬木")
+        sale.choose.invoke()
+        self.assertEqual(sale.dialog.selected, ["月麻", "a铜白银", "硬木"])
+        sale.dialog.options["白银"][1].invoke()
+        sale.dialog.destroy()
+        self.assertEqual(entry.get(), "月麻，a铜白银，硬木")
+        sale.choose.invoke()
+        sale.dialog.clear.invoke()
+        sale.dialog.apply.invoke()
+        self.assertEqual(entry.get(), "")
 
     def test_local_history_only_adds_verified_field_targets_without_creating_a_database(
         self,
@@ -167,7 +247,7 @@ class ChoiceDialogs(unittest.TestCase):
         dialog.apply.invoke()
         names = ["旧目标", "月麻", "红果", "新增材料"]
         self.assertEqual(split_names(target.get()), names)
-        cfg = dict(gather_targets=target.get(), gather_flight=True, gather_nodes=2)
+        cfg = dict(gather_targets=target.get(), gather_flight=True, gather_nodes=2, auto_field_supply=False)
         self.assertEqual(
             task_arguments("gather", cfg, slot=1, need=1, count=1),
             [
@@ -183,6 +263,7 @@ class ChoiceDialogs(unittest.TestCase):
                 names[3],
             ],
         )
+        self.assertEqual(task_arguments("watch", cfg, slot=1, need=1, count=1), ["watch"])
         field.choose.invoke()
         dialog = field.dialog
         dialog.clear.invoke()
@@ -259,6 +340,46 @@ class ChoiceDialogs(unittest.TestCase):
                     configured_recipes(json.loads(path.read_text("utf-8"))),
                     ["清爽沙拉", "惊奇爆谷"],
                 )
+                panel.nav_buttons["market"].invoke()
+                goods = picker(panel.body)
+                self.assertEqual(str(goods.preview.cget("state")), "normal")
+                goods.preview.insert(0, "带空格 ")
+                goods.preview.insert("end", "名称")
+                self.assertEqual(json.loads(path.read_text("utf-8"))["sale_only"], "带空格 名称")
+                goods.preview.delete(0, "end")
+                goods.preview.insert(0, "旧版手输商品")
+                self.assertEqual(json.loads(path.read_text("utf-8"))["sale_only"], "旧版手输商品")
+                goods.choose.invoke()
+                dialog = goods.dialog
+                self.assertEqual(dialog.selected, ["旧版手输商品"])
+                dialog.query.set("空铁")
+                self.assertIn("空铁锭", dialog.visible)
+                self.assertNotIn("软木", dialog.visible)
+                dialog.options["空铁锭"][1].invoke()
+                dialog.query.set("蜂蜜松饼")
+                dialog.options["卓越蜂蜜松饼"][1].invoke()
+                dialog.input.insert(0, "自定义新品，空铁锭")
+                dialog.apply.invoke()
+                saved = json.loads(path.read_text("utf-8"))["sale_only"]
+                self.assertEqual(goods.preview.get(), saved)
+                self.assertEqual(split_names(saved), ["旧版手输商品", "空铁锭", "卓越蜂蜜松饼", "自定义新品"])
+                self.assertEqual(task_arguments("sell", {"sale_only": saved}, slot=1, need=1, count=1),
+                                 ["sell", "--only", saved])
+                goods.choose.invoke()
+                goods.dialog.options["旧版手输商品"][1].invoke()
+                goods.dialog.destroy()
+                self.assertEqual(panel.only.get(), saved)
+                self.assertEqual(json.loads(path.read_text("utf-8"))["sale_only"], saved)
+                goods.choose.invoke()
+                goods.dialog.options["旧版手输商品"][1].invoke()
+                goods.dialog.apply.invoke()
+                self.assertEqual(split_names(json.loads(path.read_text("utf-8"))["sale_only"]),
+                                 ["空铁锭", "卓越蜂蜜松饼", "自定义新品"])
+                goods.choose.invoke()
+                goods.dialog.clear.invoke()
+                goods.dialog.apply.invoke()
+                self.assertEqual(goods.preview.get(), "")
+                self.assertEqual(json.loads(path.read_text("utf-8"))["sale_only"], "")
                 panel.nav_buttons["field"].invoke()
                 field = picker(panel.body)
                 field.choose.invoke()

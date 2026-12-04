@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum, auto
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -12,9 +13,10 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from . import task_events
+from . import mounted_dash, task_events
 from .gather_catalogue import catalogue_names, catalogue_tabs
 from .combat import CombatEncounter, CombatHUD
+from .combat_skills import on_foot_skills_visible
 from .daily_gift import daily_gift_open
 from .field_distance import one_metre_label
 from .friend_profile import friend_panel_state
@@ -35,8 +37,9 @@ from .interaction_siblings import (
 from .window import Stopped
 from .vision import ASSETS, ROOT
 from .navigation import edges
+from .obstacle_vision import obstacle_ahead, stairs_on_heading
 from .waypoint import MapEscape, NoAlternativeWaypoint, UnverifiedWaypoint
-from .world_motion import world_motion
+from .world_motion import LandingStability, world_motion
 
 
 class FieldTargetUnavailable(Stopped):
@@ -47,6 +50,18 @@ class FieldTargetUnavailable(Stopped):
 
 class NavigationStall(FieldTargetUnavailable):
     """Movement exhausted its route while the tracked target was still distant."""
+
+
+class BackgroundApproachUnavailable(FieldTargetUnavailable):
+    """The active world control did not establish a usable approach to this pin."""
+
+    def __init__(self, message, *, attempted=False):
+        super().__init__(message)
+        self.attempted = attempted
+
+
+class MountedApproachUnavailable(BackgroundApproachUnavailable):
+    """Keep the tracked pin when the available mounted control cannot approach it."""
 
 
 class WorldMarkerLost(NavigationStall):
@@ -130,7 +145,7 @@ class NodeProgress:
         self.last_read = None
         self.forward_at = 0.0
 
-    def observe(self, distance, forward_seconds):
+    def observe(self, distance, forward_seconds, *, rebased=False):
         now = time.monotonic()
         if self.checkpoint is not None and now >= self.checkpoint:
             raise BatchCheckpoint()
@@ -140,7 +155,7 @@ class NodeProgress:
             self.last_read = now
             closer = self.previous is not None and distance < self.previous - 1
             self.previous = distance
-            if self.best is None or distance <= self.best - (2 if distance < 40 else 4):
+            if rebased or self.best is None or distance <= self.best - (2 if distance < 40 else 4):
                 self.best, self.since, self.forward_at = distance, now, forward_seconds
                 return
             if closer:
@@ -222,7 +237,9 @@ class GatheringRoute:
             )
             error.retry_at = self.retry_at
             raise error
-        if not avoid_hotspot and self.blocked and self.last_waypoint:
+        if self.blocked and self.last_waypoint:
+            # Old terrain restrictions can expire while a newer enemy site is
+            # still excluded. retry_unlocated_terrain preserves all hostile sites.
             self.pins.retry_unlocated_terrain()
         if self.origin_blocked and not avoid_hotspot:
             self.origin_blocked = False
@@ -275,11 +292,23 @@ class ApproachDistance:
     def read(self, value, travel):
         self.rebased = False
         if value is None:
+            if self.candidate is not None and self.value is not None and (
+                self.candidate > self.value or self.value - self.candidate > 32
+            ):
+                self.candidate = None
+                self.hits = 0
             return None
         # Actual flight covered about 8–10 m per second in the long-distance
         # replay. Allow for faster mounts, HUD lag and win32 input timing.
-        limit = 7 + 25 * (travel - self.at)
-        jump = self.value is not None and abs(value - self.value) > limit
+        elapsed_input = travel - self.at
+        limit = 7 + 25 * elapsed_input
+        # Walking into a wall accumulates input time without travelling. A
+        # large increase still needs three neighbouring reads even after a
+        # long OCR gap. Allow ordinary closing progress over the whole gap.
+        outward_limit = 7 + 25 * min(1, elapsed_input)
+        jump = self.value is not None and (
+            self.value - value > limit or value - self.value > outward_limit
+        )
         if jump and value < self.value:
             # A dropped leading digit must never authorize landing.
             self.candidate = None
@@ -289,7 +318,11 @@ class ApproachDistance:
             for limit in self.thresholds
             if value <= limit and (self.value is None or self.value > limit)
         ]
-        if jump or self.value is None or crossed:
+        # A wall can absorb several seconds of forward input while the leading
+        # digit blends into the mount. Confirm a large plausible drop on the
+        # next readable frame before using it as progress or clearance.
+        large_drop = self.value is not None and self.value - value > 32
+        if jump or large_drop or self.value is None or crossed:
             agrees = (
                 self.candidate is not None
                 and all(self.candidate <= limit for limit in crossed)
@@ -462,8 +495,11 @@ SOURCE_OUTPUTS = {
 TREE_PRODUCTS = frozenset().union(*SOURCE_OUTPUTS.values())
 
 
-def nonwood_shrub(item, row):
-    return item in ("硬木", "软木") and row == ("pickup", "灌木")
+SHRUB_BLOCKED_ITEMS = {"硬木", "软木", "月麻"}
+
+
+def unrelated_shrub(item, row):
+    return item in SHRUB_BLOCKED_ITEMS and row == ("pickup", "灌木")
 
 
 def horizontal_turn(offset, previous, distance, has_key):
@@ -533,6 +569,7 @@ class HarvestHealth:
         self.low = None
         self.last_seen = None
         self.watched = False
+        self.monitor_bar = True
         self.finished = False
         self.shrinking = False
         self.drops = None
@@ -580,8 +617,9 @@ class HarvestHealth:
 
 
 class Field:
-    def __init__(self, nav, ledger, log=print):
+    def __init__(self, nav, ledger, log=print, *, avoid_obstacles=True, auto_battle=True):
         self.nav, self.g, self.r, self.db, self.log = nav, nav.g, nav.r, ledger, log
+        self.avoid_obstacles = avoid_obstacles
         # Watch recreates its Runner and Field after a pause. The game window
         # keeps the old tracked pin across those attempts, so keep its warning
         # with that same game session until a replacement has been verified.
@@ -603,7 +641,7 @@ class Field:
             if self.g is not None:
                 self.g.rejected_field_picks = self.rejected_picks
         self.sync_rejected_pick_day()
-        self.combat = CombatHUD(self.g, log)
+        self.combat = CombatHUD(self.g, log, self.r.ocr, auto_battle=auto_battle, is_flying=self.flying)
         with np.load(ASSETS / "digits.npz") as data:
             self.digits = dict(data)
         with np.load(ASSETS / "flight.npz") as data:
@@ -873,7 +911,7 @@ class Field:
         _, confirmed = self.select(item)
         return confirmed["toggle"] == "取消追踪"
 
-    def marker(self, frame, sprite, last=None):
+    def marker(self, frame, sprite, last=None, *, local_only=False):
         # Do not match the identical sprite in the minimap, character bar or hotkeys.
         boxes = []
         if last:
@@ -885,7 +923,8 @@ class Field:
                     min(1270, last.y + 285),
                 )
             )
-        boxes.append((0, 110, 2560, 1280))
+        if not local_only:
+            boxes.append((0, 110, 2560, 1280))
         for box in boxes:
             hits = sprite.matches(frame, box, (48, 55, 62))
             hits = [
@@ -908,7 +947,7 @@ class Field:
                     return Marker(x, y, int("".join(digits)))
                 crop = frame.crop((x - 54, y + 32, x + 54, y + 76)).resize((432, 176))
                 distance = metres("".join(word[0] for word in self.r.ocr.words(crop)))
-                if distance is not None:
+                if distance is not None and len(str(distance)) >= len(parts):
                     return Marker(x, y, distance)
                 if one_metre_label(frame, x, y):
                     return Marker(x, y, 1)
@@ -1108,7 +1147,7 @@ class Field:
         row = self.resource_row(frame, dy)
         if (
             not row
-            or nonwood_shrub(item, row)
+            or unrelated_shrub(item, row)
             or self.row_rejected(item, frame, dy, observed=row)
         ):
             return None
@@ -1228,8 +1267,17 @@ class Field:
             )
         if index is None:
             return False
-        self.g.wheel(-1 if index > 0 else 1)
+        self.scroll_prompt(base, -1 if index > 0 else 1)
         self.g.sleep(0.25)
+        return True
+
+    def scroll_prompt(self, offset, ticks):
+        if getattr(self.g, "uses_aligned_pointer", False) is True:
+            if offset is None:
+                return False
+            self.g.scroll(1642, 759 + offset, ticks)
+        else:
+            self.g.wheel(ticks)
         return True
 
     KEY_BOX = PICKUP_KEY_BOX
@@ -1340,14 +1388,30 @@ class Field:
         return False
 
     def land(self):
-        self.g.hold("CTRL", 0.7)
-        self.nav.press("T")
-        for _ in range(10):
-            self.g.sleep(0.3)
-            f, _ = self.nav.wait({"world"})
-            if not self.flying(f):
+        footing = LandingStability()
+        dismounted = False
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            frame, _ = self.nav.wait({"world"})
+            if self.nav.frame_observer != self.combat.frame:
+                self.combat.frame(frame)
+            now = time.monotonic()
+            if self.flying(frame):
+                if dismounted:
+                    footing.phase = None
+                elif footing.settled("descent", frame, now):
+                    self.nav.press("T")
+                    dismounted = True
+                    deadline = time.monotonic() + 8
+                else:
+                    self.g.hold("CTRL", 0.7, self.combat.poll)
+                    continue
+            elif not on_foot_skills_visible(frame):
+                footing.phase = None
+            elif footing.settled("on_foot", frame, now):
                 return
-        raise Stopped("未能退出骑乘，已停止地面交互")
+            self.g.sleep(0.22)
+        raise Stopped("未能确认角色在地面站稳，已停止地面交互")
 
     def detour(self, attempt, flight, interrupt=None, *, first_side="A", y=0):
         side = first_side if attempt % 2 else ("D" if first_side == "A" else "A")
@@ -1364,8 +1428,12 @@ class Field:
         )
         self.g.hold(keys, seconds, interrupt)
 
-    def clear_flight_origin(self, item, sprite, frame, marker, side, interrupt):
-        """Attempt to clear a roof or ledge without continuing to fly into it."""
+    def clear_flight_origin(
+        self, item, sprite, frame, marker, side, interrupt, *,
+        low_rim=False, retreat_first=False, vine_cliff=False,
+    ):
+        """Return the last verified marker after clearing a roof or ledge."""
+        observations = []
 
         def move(keys, seconds):
             nonlocal frame, marker
@@ -1376,6 +1444,7 @@ class Field:
                 return "unknown"
             before, original = frame, marker
             states = []
+            observations.clear()
             for delay in (0.22, 0.17):
                 self.g.sleep(delay)
                 frame, _ = self.nav.wait({"world"})
@@ -1385,8 +1454,17 @@ class Field:
                 marker = self.marker(frame, sprite, original)
                 if not marker:
                     return "unknown"
+                if low_rim and abs(marker.x - original.x) > 300:
+                    return "unknown"
+                if vine_cliff and (
+                    original.metres is None or marker.metres is None
+                    or abs(marker.x - original.x) > (65 if keys == "SPACE" else 130)
+                    or abs(marker.y - original.y) > 260
+                    or abs(marker.metres - original.metres) > 8
+                ):
+                    return "unknown"
                 if original.metres is not None and marker.metres is not None:
-                    if abs(original.metres - marker.metres) > 15:
+                    if abs(original.metres - marker.metres) > (8 if low_rim else 15):
                         return "unknown"
                 shift = math.hypot(marker.x - original.x, marker.y - original.y)
                 motion = world_motion(before, frame).state
@@ -1401,22 +1479,85 @@ class Field:
                     )
                 ):
                     states.append("moved")
+                elif vine_cliff:
+                    states.append("unknown")
                 else:
                     return "unknown"
+                if vine_cliff:
+                    observations.append((frame, marker))
+            if vine_cliff:
+                first, last = (sample for _, sample in observations)
+                if math.hypot(first.x - last.x, first.y - last.y) > 35 or abs(first.metres - last.metres) > 2:
+                    return "unknown"
+                # On a fixed camera, ascending moves the same ground marker
+                # down. Leaves and the flying companion can defeat terrain flow.
+                if keys == "SPACE":
+                    down = min(first.y, last.y) - original.y
+                    if down >= 18 or (down >= 5 and states == ["moved", "moved"]):
+                        return "moved"
+                    return "still" if states == ["still", "still"] else "unknown"
+                if keys == "W" and max(first.metres, last.metres) <= original.metres - 2:
+                    return "moved"
             return states[0] if states[0] == states[1] else "unknown"
 
-        self.log(
-            f"{item} 骑乘前进后标记与两侧地形仍静止，先原地升高并核对环境。", flush=True
-        )
+        if vine_cliff:
+            def wall_visible():
+                # A wall in either settled view vetoes forward movement.
+                return any(obstacle_ahead(view, view, target=(pin.x, pin.y), flight=True).blocked
+                           for view, pin in observations)
+
+            backed_out = False
+            for attempt in range(1, 6):
+                rise = move("SPACE", 0.75)
+                if rise == "unknown":
+                    return False
+                if rise == "moved":
+                    if wall_visible():
+                        self.log(f"{item} 第 {attempt} 段升高后岩面仍可见，保持航向。", flush=True)
+                        continue
+                    if abs(marker.x - 1280) > 160:
+                        return False
+                    start = marker.metres
+                    forward = move("W", 0.45)
+                    if forward == "unknown":
+                        return False
+                    closer = max(pin.metres for _, pin in observations) <= start - 2
+                    if forward == "moved" and closer and not wall_visible():
+                        self.log(f"{item} 水平越过岩面，原标距离 {start} → {marker.metres} 米。", flush=True)
+                        return marker
+                    if forward == "moved":
+                        continue
+                if backed_out or move(("S", side), 0.48) != "moved":
+                    return False
+                backed_out = True
+                self.log(f"{item} 短侧退已脱离原位，重新垂直升高。", flush=True)
+            return False
+
+        def advance_over_rim():
+            # Rising puts the ground marker lower on screen. Keep the achieved
+            # height while crossing the lip, before the camera follows it down.
+            if abs(marker.x - 1280) > 160:
+                return "unknown"
+            before_range = marker.metres
+            state = move("W", 0.40)
+            if (state == "moved" and before_range is not None and marker.metres is not None
+                    and marker.metres > before_range + 1):
+                return "unknown"
+            return state
+
+        action = "短侧退后再升高" if retreat_first else "原地升高"
+        self.log(f"{item} 骑乘航路持续受阻，先{action}并核对地形和标记。", flush=True)
+        if retreat_first and move(("S", side), 0.42) != "moved":
+            return False
         rise = move("SPACE", 0.85)
         if rise == "unknown":
             return False
         if rise == "moved":
-            if abs(marker.x - 1280) > 110 or abs(marker.y - 720) > 170:
-                return True
-            forward = move("W", 0.58)
+            if not low_rim and (abs(marker.x - 1280) > 110 or abs(marker.y - 720) > 170):
+                return marker
+            forward = advance_over_rim() if low_rim else move("W", 0.58)
             if forward != "still":
-                return forward == "moved"
+                return marker if forward == "moved" else False
         # The observed ascent or subsequent forward probe is physically blocked.
         # Back out of the seam once. Only try climbing again if the exit moved.
         exit_move = move(("S", side), 0.48)
@@ -1427,7 +1568,11 @@ class Field:
         if exit_move != "moved":
             return False
         self.log(f"{item} 短侧退后已核实离开原位，垂直爬升后重新对准目标。", flush=True)
-        return move("SPACE", 0.95) == "moved"
+        if move("SPACE", 0.95) != "moved":
+            return False
+        if low_rim and advance_over_rim() != "moved":
+            return False
+        return marker
 
     def cross_near_ledge(self, item, sprite, frame, original, interrupt):
         """Rise past a nearby raised edge before moving towards the tracked badge."""
@@ -1493,19 +1638,394 @@ class Field:
             self.g.sleep(0.24)
         raise NavigationStall(f"{item} 限定的升高与短距靠近未越过边缘，改查其他采集点")
 
+    def save_mounted_adjustment(self, action, before, after, *, mode="mounted"):
+        stop_file = os.environ.get("MERCHANT_STOP_FILE")
+        if not stop_file:
+            return
+        directory = Path(stop_file).parent
+        try:
+            for moment, image in (("before", before), ("after", after)):
+                image.save(directory / f"{mode}-{action}-{moment}.png")
+        except OSError as exc:
+            self.log(f"当前工单未能保存定向移动画面：{exc}", flush=True)
+
+    def mounted_adjustment(self, item, sprite, before, frame, start, attempts, *, pick):
+        """Try a bounded world control at the existing verified pin, then measure it."""
+        if (not isinstance(frame, Image.Image) or self.nav.scene(before) != "world"
+                or self.nav.scene(frame) != "world" or not self.flying(before) or not self.flying(frame)):
+            return None
+        old_offset, offset = self.prompt_key_offset(before), self.prompt_key_offset(frame)
+        if old_offset is not None or offset is not None:
+            if (pick and offset is not None and offset == old_offset
+                    and self.prompt(before, item) and self.prompt(frame, item)):
+                return dict(prompt=True, named=True, metres=start.metres,
+                            candidate=self.candidate_pick(frame, item, False), candidate_marker=start)
+            return None
+        if obstacle_ahead(before, frame, target=(start.x, start.y), flight=True).blocked:
+            return None
+        dx = start.x - 1280
+        side = ("A",) if dx < -120 else ("D",) if dx > 120 else ()
+        keys = side if abs(dx) > 480 else ("W", *side)
+        if "walk" not in attempts or (attempts["walk"] > 0 and attempts["walk"] < 4):
+            action = "walk"
+            title = f"短按 {'+'.join(keys)}"
+        elif start.metres <= 7 and start.y >= 860 and "lower" not in attempts:
+            action, title = "lower", "短按骑乘降低高度 Ctrl"
+        elif (pick and "badge" not in attempts and 480 <= start.x <= 2110 and 310 <= start.y <= 1160
+              and not (1080 <= start.x <= 1480 and start.y >= 560)
+              and self.badge(before, start.x, start.y) and self.badge(frame, start.x, start.y)):
+            action, title = "badge", "点按当前资源的世界追踪图标"
+        else:
+            return None
+        count = attempts.get(action, 0)
+        attempts[action] = -1
+        task_events.step("原地核对定向移动", f"{item} {start.metres} 米，{title}，保留当前追踪")
+        if action == "badge":
+            self.g.click(start.x, start.y)
+        else:
+            self.g.hold("CTRL" if action == "lower" else keys,
+                        0.35 if start.metres <= 7 else 0.65, self.combat.poll)
+        end = time.monotonic() + 1.7
+        last = start
+        previous = frame
+        fresh = frame
+        last_offset = None
+        while time.monotonic() < end:
+            self.g.sleep(0.14)
+            fresh = self.g.frame()
+            if self.nav.scene(fresh) != "world":
+                self.save_mounted_adjustment(action, frame, fresh)
+                raise MountedApproachUnavailable(f"{item} {title}后世界界面已改变，暂停操作并保留追踪")
+            self.combat.frame(fresh)
+            offset = self.prompt_key_offset(fresh)
+            mark = self.marker(fresh, sprite, last, local_only=True)
+            if (pick and offset is not None and offset == last_offset and self.prompt(previous, item)
+                    and self.prompt(fresh, item)):
+                return dict(prompt=True, named=True, metres=mark.metres if mark else None,
+                            candidate=self.candidate_pick(fresh, item, False), candidate_marker=mark)
+            if mounted_dash.stable_target(last, mark) and mounted_dash.moving_target(start, mark):
+                closer = start.metres - mark.metres >= (1 if start.metres <= 7 else 2)
+                centred = (abs(dx) - abs(mark.x - 1280) >= 65 and mark.metres <= start.metres + 1)
+                if (closer or centred) and world_motion(frame, fresh).state == "changed":
+                    attempts[action] = count + 1
+                    self.log(f"{item} {title}后实测地形移动，同一标记 "
+                             f"({start.x},{start.y},{start.metres}米)→({mark.x},{mark.y},{mark.metres}米)。", flush=True)
+                    return fresh
+            previous, last_offset, last = fresh, offset, mark
+        self.save_mounted_adjustment(action, frame, fresh)
+        self.log(f"{item} {title}后未核实靠近或对准，保留原追踪。", flush=True)
+        return fresh
+
+    def finish_mounted_dash(self, item, sprite, start, attempts=None):
+        """Watch the final dash and its landing without sending another movement."""
+        previous = previous_offset = None
+        last_mark = start
+        trace = []
+        next_sample = 0.0
+        deadline = time.monotonic() + 4.5
+        while time.monotonic() < deadline:
+            frame = self.g.frame()
+            offset = self.prompt_key_offset(frame)
+            if offset is not None and previous_offset == offset:
+                self.combat.frame(frame)
+                if self.nav.scene(previous) == self.nav.scene(frame) == "world":
+                    exact = self.prompt(previous, item) and self.prompt(frame, item)
+                    mark = self.marker(frame, sprite, last_mark, local_only=not exact)
+                    near = False
+                    if not exact and mark is not None and mark.metres is not None and mark.metres <= 6:
+                        before = self.marker(previous, sprite, mark, local_only=True)
+                        near = (same_close_marker(before, mark) and self.prompt(previous, item, near=True)
+                                and self.prompt(frame, item, near=True))
+                    if exact or near:
+                        return dict(prompt=True, named=bool(exact), metres=mark.metres if mark else None,
+                                    candidate=self.candidate_pick(frame, item, near), candidate_marker=mark)
+            if time.monotonic() >= next_sample:
+                self.combat.frame(frame)
+                mark = self.marker(frame, sprite, last_mark, local_only=True)
+                trace.append(mark)
+                if mark is not None:
+                    last_mark = mark
+                next_sample = time.monotonic() + 0.15
+            previous, previous_offset = frame, offset
+            self.g.sleep(0.065)
+        near = mounted_dash.close_dash_receipt(start, trace)
+        if near is not None:
+            confirmed_metres = near.metres
+            if attempts is not None:
+                # The last dash has been spent. Only measured short controls at
+                # this same portrait can bring the interaction row into range.
+                for _ in range(6):
+                    fresh, _scene = self.nav.wait({"world"})
+                    current = self.marker(fresh, sprite, near, local_only=True)
+                    if not mounted_dash.stable_target(near, current) or current.metres > 7:
+                        break
+                    result = self.mounted_adjustment(item, sprite, frame, fresh, current, attempts, pick=True)
+                    if isinstance(result, dict):
+                        return result
+                    if result is None:
+                        break
+                    frame = result
+                    near = self.marker(frame, sprite, current, local_only=True)
+                    if near is None or near.metres is None:
+                        break
+            raise MountedApproachUnavailable(f"{item} 最后一次冲刺已连续核实 {start.metres}→{confirmed_metres} 米，"
+                                             "停留后仍无可确认的采集选项，保留当前追踪")
+        raise MountedApproachUnavailable(f"{item} 最后一次冲刺后未持续核实近距落点和采集选项，保留当前追踪")
+
+    def approach_mounted_background(self, item, sprite, frame, stop_at, pick, allow_dash):
+        """Send one confirmed dash, then reacquire the tracked resource before moving again."""
+        previous = self.marker(frame, sprite)
+        sent_from = None
+        sent_frame = None
+        landing = None
+        full_steps = 0
+        count = 0
+        budget = None
+        deadline = time.monotonic() + 14
+        settled_at = 0.0
+        missing = 0
+        near_since = None
+        waiting = None
+        detail = "骑乘控件或目标距离尚未读清"
+        observed_from = previous
+        closer_reads = 0
+        adjustments = {}
+        while time.monotonic() < deadline:
+            self.combat.frame(frame)
+            self.g.sleep(0.18)
+            fresh, _ = self.nav.wait({"world"})
+            self.combat.frame(fresh)
+            current = self.marker(fresh, sprite, previous)
+            stable = mounted_dash.stable_target(previous, current)
+            connected = mounted_dash.moving_target(previous, current)
+            already_approaching = False
+            if not connected or sent_from is not None or current.metres > previous.metres + 1:
+                observed_from, closer_reads = current, 0
+            elif current.metres < previous.metres:
+                closer_reads += 1
+                if (closer_reads >= 2 and observed_from is not None and observed_from.metres is not None
+                        and observed_from.metres - current.metres >= 3):
+                    task_events.step("正在接近当前追踪", f"{item} 连续实读 {observed_from.metres}→{current.metres} 米")
+                    observed_from, closer_reads = current, 0
+                    deadline = time.monotonic() + 14
+                already_approaching = True
+            if self.node_progress is not None:
+                try:
+                    self.node_progress.observe(current.metres if connected else None, 0.0)
+                except NavigationStall as exc:
+                    raise MountedApproachUnavailable(f"{item} {exc}，保留当前追踪") from exc
+            if pick:
+                first_offset = self.prompt_key_offset(frame)
+                if first_offset is not None and self.prompt_key_offset(fresh) == first_offset:
+                    near = stable and same_close_marker(previous, current)
+                    exact = self.prompt(frame, item) and self.prompt(fresh, item)
+                    if exact or (near and self.prompt(frame, item, near=True)
+                                 and self.prompt(fresh, item, near=True)):
+                        return dict(prompt=True, named=bool(exact),
+                                    metres=current.metres if current else None,
+                                    candidate=self.candidate_pick(fresh, item, bool(near)),
+                                    candidate_marker=current)
+            if not self.flying(frame) or not self.flying(fresh):
+                raise MountedApproachUnavailable(f"{item} 骑乘控件已改变，保留当前追踪")
+            if time.monotonic() >= settled_at:
+                missing = 0 if connected else missing + 1
+                if missing >= 5:
+                    raise MountedApproachUnavailable(f"{item} 骑乘时未能持续核实同一资源标记，保留当前追踪")
+            if stable and not already_approaching and time.monotonic() >= settled_at:
+                if sent_from is not None:
+                    reduction = sent_from.metres - current.metres
+                    shift_limit = 480 if sent_from.metres <= 18 and current.metres <= 6 else 400
+                    if not 3 <= reduction <= 32 or math.hypot(
+                        current.x - sent_from.x, current.y - sent_from.y
+                    ) > shift_limit:
+                        # Some accepted presses begin moving after the first two stable reads.
+                        if time.monotonic() < settled_at + 1.8:
+                            frame, previous = fresh, current
+                            continue
+                        motion = (world_motion(sent_frame, fresh).state
+                                  if isinstance(sent_frame, Image.Image) and isinstance(fresh, Image.Image)
+                                  else "unknown")
+                        unchanged = mounted_dash.stable_target(sent_from, current)
+                        barrier = obstacle_ahead(frame, fresh, target=(current.x, current.y), flight=True)
+                        if unchanged and motion == "still" and barrier.blocked:
+                            raise NavigationStall(f"{item} 定向冲刺后距离仍为 {current.metres} 米，"
+                                                  f"两侧地形静止且前方持续可见{barrier.reason}")
+                        response = {"still": "地形静止", "changed": "地形画面已移动",
+                                    "unknown": "地形位移未核实"}[motion]
+                        raise MountedApproachUnavailable(f"{item} 已发一次冲刺，{response}，"
+                            f"未核实接近同一标记（{sent_from.metres}→{current.metres} 米），保留当前追踪")
+                    self.log(f"{item} 骑乘冲刺后 {sent_from.metres}→{current.metres} 米。", flush=True)
+                    if mounted_dash.full_forward_step(sent_from, current):
+                        full_steps = full_steps + 1 if mounted_dash.stable_target(landing, sent_from) else 1
+                    else:
+                        full_steps = 0
+                    landing = current
+                    sent_from = None
+                    sent_frame = None
+                    waiting = None
+                if not pick and current.metres <= stop_at:
+                    return {"prompt": False, "metres": current.metres}
+                if pick and current.metres <= 6:
+                    if near_since is None:
+                        near_since = time.monotonic()
+                    if time.monotonic() - near_since < 1.2:
+                        frame, previous = fresh, current
+                        continue
+                else:
+                    near_since = None
+                if not allow_dash:
+                    raise MountedApproachUnavailable(f"{item} 未启用飞行接近且没有可确认的采集选项，保留当前追踪")
+                if budget is None:
+                    budget = mounted_dash.world_dash_budget(current.metres)
+                remaining = budget - count
+                if remaining <= 0:
+                    if pick and current.metres <= 7:
+                        result = self.mounted_adjustment(item, sprite, frame, fresh, current, adjustments, pick=True)
+                        if isinstance(result, dict):
+                            return result
+                        if result is not None:
+                            frame, previous = result, self.marker(result, sprite, current)
+                            continue
+                    raise MountedApproachUnavailable(f"{item} 已完成 {count} 次限定冲刺，"
+                                                     f"距目标 {current.metres} 米，保留当前追踪")
+                final_step = (
+                    mounted_dash.near_forward_target(previous) and mounted_dash.near_forward_target(current)
+                ) or (
+                    full_steps >= 2
+                    and mounted_dash.final_target(previous, landing)
+                    and mounted_dash.final_target(current, landing)
+                )
+                if not final_step and not (mounted_dash.forward_target(previous, remaining)
+                                           and mounted_dash.forward_target(current, remaining)):
+                    result = self.mounted_adjustment(item, sprite, frame, fresh, current, adjustments, pick=pick)
+                    if isinstance(result, dict):
+                        return result
+                    if result is not None:
+                        frame, previous = result, self.marker(result, sprite, current)
+                        continue
+                    status = "等待目标进入已验证的骑乘冲刺方向和距离"
+                    detail = f"{status}，目标 {current.metres} 米、画面位置 ({current.x},{current.y})，已发 {count} 步"
+                    if waiting != status:
+                        task_events.step("保持当前追踪", f"{item} {detail}", state="等待中")
+                    waiting = status
+                    frame, previous = fresh, current
+                    continue
+                target = current.x, current.y
+                obstacle = obstacle_ahead(frame, fresh, target=target, flight=True)
+                if obstacle.blocked:
+                    if not (obstacle.reason == "前方大面积立面" and full_steps >= 1
+                            and mounted_dash.stable_target(current, landing)
+                            and stairs_on_heading(frame, fresh, target)):
+                        raise MountedApproachUnavailable(f"{item} 当前冲刺方向可见{obstacle.reason}，"
+                                                         f"未向该障碍发起冲刺，保留当前追踪")
+                if mounted_dash.dash_ready(frame) and mounted_dash.dash_ready(fresh):
+                    task_events.step("骑乘接近采集点", f"{item} {current.metres} 米，投递第 {count + 1}/{budget} 次定向冲刺")
+                    self.g.click(2442, 1320)
+                    sent_from = current
+                    sent_frame = fresh
+                    count += 1
+                    settled_at = time.monotonic() + 0.9
+                    deadline = time.monotonic() + 14
+                    if pick and final_step:
+                        return self.finish_mounted_dash(item, sprite, current, adjustments)
+                else:
+                    status = "等待骑乘冲刺控件就绪"
+                    detail = f"{status}，距目标 {current.metres} 米，已发 {count} 步"
+                    if waiting != status:
+                        task_events.step("保持当前追踪", f"{item} {detail}", state="等待中")
+                    waiting = status
+            frame, previous = fresh, current
+        raise MountedApproachUnavailable(f"{item} {detail}，保留当前追踪",
+                                         attempted=bool(adjustments) or count > 0)
+
+    def approach_foot_background(self, item, sprite, frame, stop_at, pick):
+        """Read back a single directed step before sending any further movement."""
+        last = self.marker(frame, sprite)
+        start = origin = None
+        maximum = 1
+        sent = 0
+        action = ""
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            self.g.sleep(0.17)
+            fresh = self.g.frame()
+            if self.nav.scene(fresh) != "world":
+                raise BackgroundApproachUnavailable(f"{item} 步行途中界面已改变，保留当前追踪")
+            self.combat.frame(fresh)
+            current = self.marker(fresh, sprite, last, local_only=last is not None)
+            steady = mounted_dash.stable_target(last, current)
+            if self.node_progress is not None:
+                try:
+                    self.node_progress.observe(current.metres if steady else None, 0.0)
+                except NavigationStall as exc:
+                    raise BackgroundApproachUnavailable(f"{item} 步行未取得移动回执，保留当前追踪") from exc
+            offset = self.prompt_key_offset(fresh)
+            if pick and offset is not None and offset == self.prompt_key_offset(frame):
+                near = same_close_marker(last, current)
+                named = self.prompt(frame, item) and self.prompt(fresh, item)
+                if named or (near and self.prompt(frame, item, near=True) and self.prompt(fresh, item, near=True)):
+                    return dict(prompt=True, named=bool(named), metres=current.metres if current else None,
+                                candidate=self.candidate_pick(fresh, item, near), candidate_marker=current)
+            if self.flying(frame) or self.flying(fresh):
+                raise BackgroundApproachUnavailable(f"{item} 步行姿态已改变，保留当前追踪")
+            if steady and not pick and current.metres <= stop_at:
+                return dict(prompt=False, metres=current.metres)
+            if steady and start is not None and mounted_dash.moving_target(start, current):
+                nearer = current.metres <= start.metres - (1 if start.metres <= 7 else 2)
+                centred = (action != "W" and current.metres <= start.metres
+                           and abs(start.x - 1280) - abs(current.x - 1280) >= 65)
+                if (nearer or centred) and world_motion(origin, fresh).state == "changed":
+                    self.log(f"{item} 步行 {action} 实测 ({start.x},{start.y},{start.metres}米)"
+                             f"→({current.x},{current.y},{current.metres}米)。", flush=True)
+                    start = origin = None
+                    deadline = time.monotonic() + 2
+            if (steady and start is None and sent < maximum and offset is None
+                    and self.prompt_key_offset(frame) is None):
+                dx = current.x - 1280
+                # Edge badges also represent targets behind the player. A side step
+                # can be checked here without blindly marching straight ahead.
+                action = ("A" if dx < 0 else "D") if abs(dx) > 220 else "W"
+                if action == "W" and obstacle_ahead(frame, fresh, target=(current.x, current.y), flight=False).blocked:
+                    raise BackgroundApproachUnavailable(f"{item} 前方步行路线尚未核实，保留当前追踪")
+                if not sent:
+                    maximum = min(24, max(2, current.metres // 2 + 2))
+                task_events.step("核实步行接近", f"{item} ({current.x},{current.y}) {current.metres} 米，定向短按 {action}")
+                start, origin = current, fresh
+                sent += 1
+                self.g.hold(action, 0.35 if current.metres <= 7 else 0.65, self.combat.poll)
+                deadline = time.monotonic() + 2.1
+            frame = fresh
+            if current is not None:
+                last = current
+        if start is not None:
+            self.save_mounted_adjustment(action, origin, frame, mode="foot")
+            after = f"{last.metres} 米" if last is not None and last.metres is not None else "距离未读清"
+            raise BackgroundApproachUnavailable(
+                f"{item} 步行短按 {action} 后未核实靠近或对准（{start.metres} 米→{after}），保留当前追踪",
+                attempted=True)
+        raise BackgroundApproachUnavailable(f"{item} 步行未能继续核实同一目标或采集选项，保留当前追踪")
+
     def approach(self, item, sprite, stop_at=3, flight=True, pick=False):
         """Centre the world badge, then move a short distance and observe again."""
         task_events.step("接近采集点", item)
         ground = ground_resource(item)
         allow_ledge_flight = flight and pick
         keep_height = False
+        landed_for_pick = False
         ranges = ApproachDistance({stop_at, 4, 6, 8})
         travel = 0.0
         foot_marker = None
         foot_reads = 0
         foot_adjusted = False
-        if pick:
+        first = None
+        aligned = getattr(self.g, "uses_aligned_pointer", False) is True
+        if aligned:
             first, _ = self.nav.wait({"world"})
+            if self.flying(first):
+                return self.approach_mounted_background(item, sprite, first, stop_at, pick, flight)
+        if pick:
+            if first is None:
+                first, _ = self.nav.wait({"world"})
             first_marker = self.marker(first, sprite)
             first_distance = None
             if first_marker:
@@ -1563,8 +2083,15 @@ class Field:
                     if ground and self.flying(first):
                         self.land()
                     flight = False
+        if aligned:
+            self.combat.frame(first)
+            return self.approach_foot_background(item, sprite, first, stop_at, pick)
         if flight and not keep_height:
             flight = self.takeoff()
+            if flight and getattr(self.g, "uses_aligned_pointer", False) is True:
+                mounted, _ = self.nav.wait({"world"})
+                if self.flying(mounted):
+                    return self.approach_mounted_background(item, sprite, mounted, stop_at, pick, True)
         marker = None
         last_dir = 1
         missing = stalls = detours = 0
@@ -1573,6 +2100,12 @@ class Field:
         moved = False
         forward_seconds = progress_at = 0.0
         previous_stride = None
+        forward_view = None
+        bypass_range = None
+        bypass_attempts = 0
+        last_rim_range = None
+        last_cliff_range = None
+        rim_attempts = 0
         last_clearance_metres = None
         still_strides = clearance_attempts = 0
         still_seconds = 0.0
@@ -1582,9 +2115,13 @@ class Field:
         last_pitch = None
         last_turn_x = None
         pitch_stalls = 0
+        lower_probe_range = None
+        lower_turns = lower_descents = 0
         waiting = 0
         near_frames = 0
         near_interaction = NearInteraction()
+        near_probe = None
+        tried_near_probe = False
         ledge_reads = 0
         ledge_distance = None
         crossed_ledge = False
@@ -1596,18 +2133,31 @@ class Field:
         progress = deque(maxlen=3)
         while step - last_progress < 220:
             step += 1
+            # A view is good for exactly the next observation. Turning, losing
+            # the marker or handling an interaction discards the straight stride.
+            before_forward, forward_view = forward_view, None
             frame, _ = self.nav.wait({"world"})
             current = self.marker(frame, sprite, marker)
             if current is not None:
                 last_visible_frame = frame
+            previous_range = ranges.value
             distance = ranges.read(current.metres if current else None, travel)
             if ranges.rebased:
+                self.log(
+                    f"{item} 距离从 {previous_range} 米变为连续三次复核的 {distance} 米，重新计量接近进度。",
+                    flush=True,
+                )
+                before_forward = bypass_range = None
+                bypass_attempts = 0
                 best = obstacle = milestone = None
                 last_clearance_metres = None
                 last_turn_x = None
                 stalls = detours = stable_badge = 0
                 progress.clear()
             if distance is not None:
+                if bypass_range is not None and distance <= bypass_range - 6:
+                    bypass_range = None
+                    bypass_attempts = 0
                 confirmed_distance = distance
                 near_frames = 3 if distance <= 6 else 0
                 if distance > 8 and near_interaction.best is not None:
@@ -1654,7 +2204,7 @@ class Field:
                 }
                 return reached
             if self.node_progress is not None:
-                self.node_progress.observe(distance, forward_seconds)
+                self.node_progress.observe(distance, forward_seconds, rebased=ranges.rebased)
             if pick and current and current.y >= 720 and distance in (0, 1):
                 foot_marker = current
             elif (
@@ -1668,11 +2218,18 @@ class Field:
             ):
                 foot_marker = None
                 foot_reads = 0
-            if foot_marker:
+            # At a cluster the tracked plant may be at our feet while another
+            # row is selected. Let the bounded near adjustment expose it.
+            other_foot_row = (
+                foot_marker and not ground and at_prompt
+                and self.selected_prompt_key(frame) and not self.flying(frame)
+            )
+            if foot_marker and not other_foot_row:
                 # A badge at the player's feet need not be centred. Turning
                 # towards it moves the F row in and out of view.
-                if flight and self.flying(frame):
+                if not landed_for_pick and self.flying(frame):
                     self.land()
+                    landed_for_pick = True
                     flight = False
                 if foot_reads == 0:
                     self.log(f"{item} 标记已在脚下，原地复读 F 选项。", flush=True)
@@ -1710,6 +2267,106 @@ class Field:
                 near_label = self.near_interaction_label(frame)
                 has_key = has_key or near_label is not None
             interrupt = self.new_prompt if pick and not has_key else self.combat.poll
+            sighting = None
+            rim_range = distance if distance is not None else confirmed_distance
+            prior_pin = previous_stride[1] if previous_stride else None
+            stalled_cliff = (
+                current and prior_pin and current.metres is not None and prior_pin.metres is not None
+                and distance is not None and distance >= prior_pin.metres
+                and math.hypot(current.x - prior_pin.x, current.y - prior_pin.y) <= 65
+            )
+            if (
+                before_forward is not None and not has_key and current and rim_range is not None
+                and (2 <= rim_range <= 20 or stalled_cliff) and abs(current.x - 1280) <= 180
+                and abs(current.y - 720) <= 320 and self.flying(frame)
+                and (distance is not None or (
+                    marker and math.hypot(current.x - marker.x, current.y - marker.y) <= 65
+                ))
+            ):
+                # Inspect the actual straight-stride pair before a camera turn,
+                # descent or distance-only detour can discard it. Intermittent
+                # digits do not erase a co-located badge or the visible rock.
+                sighting = obstacle_ahead(
+                    before_forward, frame, target=(current.x, current.y), flight=True,
+                )
+                if (stalled_cliff and sighting.blocked and sighting.side is None
+                        and sighting.reason == "藤蔓遮挡的连续岩面"
+                        and (pick or not self.selected_prompt_key(frame))):
+                    if self.new_prompt() is True:
+                        continue
+                    if last_cliff_range is not None and distance > last_cliff_range - 6:
+                        raise NavigationStall(f"{item} 越过后再次被同一岩面阻挡")
+                    last_cliff_range = distance
+                    task_events.step("识别前方障碍", f"{item} {distance} 米，藤蔓遮挡的连续岩面，沿原标分段爬升")
+                    side = "D" if current.x >= 1280 else "A"
+                    crossed = self.clear_flight_origin(
+                        item, sprite, frame, current, side, self.new_prompt, vine_cliff=True,
+                    )
+                    if not crossed and self.new_prompt() is not True:
+                        raise NavigationStall(f"{item} 分段爬升后仍未核实越过藤蔓岩面")
+                    if crossed and self.node_progress:
+                        self.node_progress.since = time.monotonic()
+                        self.node_progress.forward_at = forward_seconds
+                    marker = crossed or current
+                    previous_stride = last_pitch = last_turn_x = None
+                    flight = True
+                    moved = False
+                    continue
+                if sighting.blocked and sighting.reason == "前方低矮岩壁" and rim_range <= 20:
+                    if interrupt() is True:
+                        continue
+                    if rim_attempts >= 2:
+                        raise NavigationStall(f"{item} 升高短飞后，原标前仍有连续的低矮岩壁")
+                    retreat_first = last_rim_range is not None and rim_range > last_rim_range - 4
+                    rim_attempts += 1
+                    last_rim_range = rim_range
+                    side = "D" if current.x > 1280 else "A"
+                    task_events.step(
+                        "识别前方障碍",
+                        f"{item} 约 {rim_range} 米，前方低矮岩壁，升高后水平越过原标前的岩沿",
+                    )
+                    crossed = self.clear_flight_origin(
+                        item, sprite, frame, current, side, interrupt,
+                        low_rim=True, retreat_first=retreat_first,
+                    )
+                    if not crossed:
+                        self.log(f"{item} 岩沿尚未核实通过，重新观察同一标记与交互。", flush=True)
+                    flight = True
+                    moved = False
+                    previous_stride = last_pitch = last_turn_x = None
+                    marker = crossed or current
+                    if crossed and self.node_progress:
+                        self.node_progress.since = time.monotonic()
+                        self.node_progress.forward_at = forward_seconds
+                    continue
+            if near_probe is not None:
+                original, retries = near_probe
+                near_probe = None
+                if (
+                    not has_key and retries and current and current.metres is None
+                    and math.hypot(current.x - original.x, current.y - original.y) <= 45
+                ):
+                    near_probe = (original, retries - 1)
+                    self.g.sleep(0.15)
+                    continue
+                if not has_key and same_close_marker(original, current):
+                    # A nearby automatic handoff can leave the mount hovering
+                    # above the plant while this leg is in walking mode.
+                    if self.flying(frame):
+                        self.land()
+                        landed_for_pick = True
+                        self.log(f"{item} 近标前进无进展，已确认骑乘并落地复核原点。", flush=True)
+                    else:
+                        side = "D" if current.x > 1280 else "A"
+                        self.log(f"{item} 近标停步后仍无 F，单独侧移 {side} 后复核原点。", flush=True)
+                        started = time.monotonic()
+                        interrupted = self.g.hold(side, 0.65, interrupt) is True
+                        travel += min(0.65, time.monotonic() - started) if interrupted else 0.65
+                        clearance_attempts += 1
+                        self.g.sleep(0.20)
+                    flight = moved = False
+                    previous_stride = last_pitch = last_turn_x = None
+                    continue
             ledge_range = distance
             if ledge_range is None and ledge_reads:
                 ledge_range = near_range_bound(marker, current)
@@ -1779,7 +2436,13 @@ class Field:
             if distance is not None:
                 ledge_reads = 0
                 ledge_distance = None
-            if ground and has_key and near_frames:
+            # A nearby shrub can own F while the tracked flower is still a
+            # few metres ahead. Use the same bounded ground approach as for
+            # a tree, while keeping airborne pickups on their own flight path.
+            approach_past_row = pick and has_key and near_frames and (
+                ground or (current is not None and not self.flying(frame))
+            )
+            if approach_past_row:
                 # The short grounded adjustments below already measure progress.
                 previous_stride = None
                 still_strides = 0
@@ -1816,7 +2479,7 @@ class Field:
                     and flight
                     and not has_key
                     and confirmed_distance is not None
-                    and confirmed_distance >= 15
+                    and confirmed_distance > 6
                     and still_strides >= 2
                     and still_seconds >= 1.1
                     and (
@@ -1905,6 +2568,44 @@ class Field:
                 self.g.sleep(0.25)
                 continue
             edge_bearing = not missing and moves_along_hud_edge(marker, current)
+            offset_x, offset_y = current.x - 1280, current.y - 720
+            edge_radius = (offset_x / 832) ** 2 + (offset_y / 466) ** 2
+            if lower_probe_range is not None:
+                if edge_radius < 0.85 or (
+                    distance is not None and distance <= lower_probe_range - 4
+                ):
+                    lower_probe_range = None
+                    lower_turns = lower_descents = 0
+                elif offset_y > 0 and abs(offset_x) > 100 and 0.96 <= edge_radius <= 1.06:
+                    # The probe moved the portrait along the HUD ellipse: it
+                    # gives a bearing, not a height. Keep turning horizontally.
+                    edge_bearing = True
+            if (
+                flight and not missing and marker is not None and not has_key
+                and distance is not None and distance >= 15 and marker.metres is not None
+                and abs(marker.metres - distance) <= 2 and abs(offset_x) <= 100
+                and abs(marker.x - 1280) <= 125 and offset_y >= 445 and marker.y >= 1165
+                and 0.96 <= edge_radius <= 1.06 and self.flying(frame)
+            ):
+                if lower_probe_range is None:
+                    lower_probe_range = distance
+                if lower_turns < 2:
+                    if lower_turns == 0:
+                        self.log(f"{item} 方位连续停在屏幕下沿，先水平转向复核。", flush=True)
+                        last_dir = 1 if offset_x >= 0 else -1
+                    self.g.turn(last_dir * 180, 0)
+                    lower_turns += 1
+                elif lower_descents < 2:
+                    started = time.monotonic()
+                    interrupted = self.g.hold("CTRL", 0.65, interrupt) is True
+                    travel += min(0.65, time.monotonic() - started) if interrupted else 0.65
+                    lower_descents += 1
+                else:
+                    raise NavigationStall(f"{item} 下沿方位转向、降低高度后仍未接近（{distance} 米）")
+                self.g.sleep(0.22)
+                marker = current
+                last_pitch = last_turn_x = None
+                continue
             missing = 0
             if (
                 moved
@@ -1915,18 +2616,22 @@ class Field:
             else:
                 stable_badge = 0
             marker = current
-            if (
-                pick
-                and flight
-                and distance is not None
-                and (
+            # A nearby handoff disables long-range flight, but the avatar can
+            # still be mounted above the next plant. A low badge with no F
+            # needs an actual dismount before a horizontal stride can help.
+            below_mount = (
+                pick and not landed_for_pick and not has_key
+                and distance is not None and distance <= 6 and current.y >= 1000
+                and self.flying(frame)
+            )
+            if below_mount or (
+                pick and flight and distance is not None and (
                     (ground and distance <= 8)
-                    or (
-                        item in {"红果", "清月果", "苦阳果", "桃荔子"} and distance <= 4
-                    )
+                    or (item in {"红果", "清月果", "苦阳果", "桃荔子"} and distance <= 4)
                 )
             ):
                 self.land()
+                landed_for_pick = True
                 flight = False
                 moved = False
                 self.log(f"已落地，寻找 {item} 的 F 交互提示", flush=True)
@@ -1934,8 +2639,10 @@ class Field:
             if pick and distance is not None and distance <= 6 and distance < nearest:
                 nearest = distance
                 frame.save(ROOT / "data" / "last_field_near.png")
-            if pick and ground and has_key and near_frames:
+            if approach_past_row:
                 if near_interaction.best is None and distance is not None:
+                    if near_label is None and not ground:
+                        near_label = self.near_interaction_label(frame)
                     self.log(
                         f"{item} 标记已到 {distance} 米，当前 F 选项「{near_label or '未核实'}」，"
                         "沿同一标记短距接近后复核。",
@@ -2010,6 +2717,19 @@ class Field:
                     and abs(x) <= 90
                     and abs(y) <= 150
                 ):
+                    if (
+                        pick and not has_key and not tried_near_probe and not clearance_attempts
+                        and stable_badge >= 2 and 2 <= distance <= 6 and current.y >= 720
+                    ):
+                        # Several forward strides left the same low badge in
+                        # place. Stop once so the interaction list can settle
+                        # before choosing a physical adjustment on the next frame.
+                        tried_near_probe = True
+                        near_probe = (current, 2)
+                        moved = False
+                        previous_stride = None
+                        self.g.sleep(0.45)
+                        continue
                     if obstacle is None:
                         obstacle = best
                         first_side = "D" if x > 0 else "A"
@@ -2060,7 +2780,12 @@ class Field:
                     moved = False
                     continue
                 last_pitch = y
-                dx = horizontal_turn(x, last_turn_x, distance, has_key)
+                turn_range = distance
+                if current.metres is None and ranges.at == travel:
+                    # Only the camera moved since this range was confirmed.
+                    # Side-pinned badges often hide their digits mid-turn.
+                    turn_range = ranges.value
+                dx = horizontal_turn(x, last_turn_x, turn_range, has_key)
                 dy = round(np.clip(y * 0.30, -60, 60)) if abs(y) > 65 else 0
                 if dx:
                     last_dir = 1 if dx > 0 else -1
@@ -2068,7 +2793,8 @@ class Field:
                 self.g.turn(dx, dy)
                 self.g.sleep(0.34)
                 continue
-            if step % 5 == 0 and flight and not self.flying(frame):
+            remounted = step % 5 == 0 and flight and not self.flying(frame)
+            if remounted:
                 flight = self.takeoff()
             last_pitch = None
             last_turn_x = None
@@ -2081,12 +2807,87 @@ class Field:
                     0.14, min(0.95, (distance - (0 if pick else stop_at)) * 0.065)
                 )
             seconds = min(seconds, 0.19) if has_key else seconds
+            watch_path = (
+                self.avoid_obstacles
+                and not remounted
+                and distance is not None
+                and (distance > max(8, stop_at + 1) or (
+                    pick and 6 < distance <= 8 and not has_key and self.flying(frame)
+                ))
+                and (bypass_attempts < 2 or (flight and bypass_attempts == 2))
+                and isinstance(frame, Image.Image)
+            )
+            if watch_path:
+                # A short ground stride bounds the distance travelled before
+                # checking the newly exposed path, even while range improves.
+                if not flight:
+                    seconds = min(seconds, 0.48)
+                if before_forward is not None:
+                    sighting = sighting or obstacle_ahead(
+                        before_forward, frame,
+                        target=(marker.x, marker.y), flight=bool(flight),
+                    )
+                    blocked_after_climb = (
+                        bypass_attempts == 1 and sighting.side is None
+                        and bypass_range is not None and distance >= bypass_range - 1
+                    )
+                    if (flight and sighting.reason != "藤蔓遮挡的连续岩面"
+                            and (bypass_attempts == 2 or blocked_after_climb)
+                            and sighting.blocked and not has_key and self.flying(frame)):
+                        side = {"left": "A", "right": "D"}.get(sighting.side, first_side)
+                        if interrupt() is True:
+                            continue
+                        bypass_attempts = 3  # only one escape until the range improves
+                        if not self.clear_flight_origin(item, sprite, frame, current, side, interrupt):
+                            raise NavigationStall(f"{item} 连续绕行后岩壁仍遮住航向，改查其他点")
+                        self.log(f"{item} 已脱离岩壁，重新接近同一追踪标记。", flush=True)
+                        previous_stride = last_pitch = last_turn_x = None
+                        continue
+                    key = {"left": "A", "right": "D"}.get(sighting.side)
+                    if (
+                        sighting.blocked and key is None and flight
+                        and bypass_attempts == 0 and self.flying(frame)
+                        and sighting.reason != "藤蔓遮挡的连续岩面"
+                        and (sighting.reason != "翼侧岩壁遮挡航路"
+                             or (previous_range is not None and distance >= previous_range))
+                    ):
+                        # A wall can close both sides of a low flight. Try the
+                        # existing vertical escape once before the stall loop.
+                        key = "SPACE"
+                    if (
+                        sighting.blocked
+                        and key
+                        and bypass_attempts < 2
+                        and not (has_key and self.prompt(frame, item))
+                    ):
+                        if interrupt() is True:
+                            continue
+                        action = {"A": "向左侧移", "D": "向右侧移", "SPACE": "短暂升高"}[key]
+                        task_events.step(
+                            "识别前方障碍",
+                            f"{item} 距离 {distance} 米，{sighting.reason}，{action}后复核原标记",
+                        )
+                        if bypass_range is None:
+                            bypass_range = distance
+                        bypass_attempts += 1
+                        started = time.monotonic()
+                        interrupted = self.g.hold(key, 0.50, interrupt) is True
+                        travel += (
+                            min(0.50, time.monotonic() - started) if interrupted else 0.50
+                        )
+                        moved = False
+                        stable_badge = 0
+                        last_turn_x = last_pitch = None
+                        self.g.sleep(0.16)
+                        continue
             started = time.monotonic()
             interrupted = self.g.hold("W", seconds, interrupt) is True
             held = min(seconds, time.monotonic() - started) if interrupted else seconds
             travel += held
             if isinstance(frame, Image.Image) and held > 0:
                 previous_stride = (frame, marker, held)
+            if watch_path and not interrupted:
+                forward_view = frame
             moved = not interrupted
             forward_seconds += held
             self.g.sleep(0.22)
@@ -2194,6 +2995,8 @@ class Field:
         previous = self.nav.frame_observer
         self.nav.frame_observer = self.combat.frame
         encounters = 0
+        interruptions_without_progress = 0
+        relocate = False
         pending = None
         first_stock = None
         completed = 0
@@ -2216,6 +3019,7 @@ class Field:
                         )
                         pending = None
                         if result:
+                            interruptions_without_progress = 0
                             first_stock = before if first_stock is None else first_stock
                             collected += result["collected"]
                             completed += confirmed
@@ -2242,11 +3046,16 @@ class Field:
                                     collected=collected,
                                     points=completed,
                                 )
+                    if interruptions_without_progress >= 12:
+                        raise RouteSearchExhausted(
+                            f"同一路线连续十二次遇敌且无采集进展，暂缓采集 {item}"
+                        )
                     if encounters >= 3:
                         raise RouteSearchExhausted(
                             f"同一路线三次遇敌，已脱战并暂缓采集 {item}"
                         )
-                    if encounters == 2:
+                    after_waypoint = relocate
+                    if relocate:
                         self.log("原采集路线再次遇敌，脱战后更换星脉点。", flush=True)
                         route = self.gathering_routes.get(item)
                         excluded = route.waypoints.copy() if route else set()
@@ -2261,6 +3070,7 @@ class Field:
                         self.clear_rejected_picks(item)
                         if route:
                             route.relocated(name)
+                        relocate = False
                         self.check_batch_expiry(batch_day, before_pick)
                     result = self.collect(
                         item,
@@ -2270,7 +3080,7 @@ class Field:
                         points=points - completed,
                         checkpoint_at=checkpoint_at,
                         before_pick=before_pick,
-                        after_waypoint=encounters == 2,
+                        after_waypoint=after_waypoint,
                         **(
                             {"avoid_hotspot": True} if item in self.unsafe_items else {}
                         ),
@@ -2343,7 +3153,11 @@ class Field:
                 except CombatEncounter as encounter:
                     if encounter.receipt is not None:
                         pending = encounter.receipt, encounter.before, encounter.points
-                    if getattr(encounter, "avoid_target", False):
+                    outcome = self.combat.resolve(encounter)
+                    interruptions_without_progress += 1
+                    if outcome == "boundary" or (
+                        outcome == "warning" and encounter.avoid_target
+                    ):
                         self.unsafe_items.add(item)
                         route = self.gathering_routes.get(item)
                         if route:
@@ -2351,12 +3165,13 @@ class Field:
                                 route.pins.mark_hazard()
                             else:
                                 route.failed("遇敌")
-                    self.combat.retreat()
-                    encounters += 1
+                    if outcome in ("boundary", "warning"):
+                        encounters += 1
+                        relocate = encounters == 2
                     self.log(
                         f"已脱战，准备改采别处的 {item}。"
                         if item in self.unsafe_items
-                        else f"脱战后重新核对原采集目标 {item}。",
+                        else f"已脱战，重新核对原采集目标 {item}。",
                         flush=True,
                     )
         finally:
@@ -2483,6 +3298,9 @@ class Field:
                     if leaving
                     else "地形受阻"
                 )
+                options = {"leaving_interaction": True} if leaving else {}
+                if reason == "地形受阻" and flight and getattr(self.g, "uses_aligned_pointer", False) is True:
+                    options["check_mounted_heading"] = True
                 if (
                     route and (route.origin_blocked or route.failures >= 3)
                 ) or not choose_alternative(
@@ -2491,7 +3309,7 @@ class Field:
                     sprite,
                     history=route.pins if route else None,
                     reason=reason,
-                    **({"leaving_interaction": True} if leaving else {}),
+                    **options,
                 ):
                     if avoid_hotspot and after_waypoint:
                         raise RouteSearchExhausted(
@@ -2783,7 +3601,14 @@ class Field:
                 if health is not None and isinstance(guard, Image.Image):
                     drops.baseline(guard)
                     health.drops = drops
-                self.harvest(item, work, health, receipt)
+                    icon, label = evidence_at_pick["row"]
+                    # An exact ordinary plant pickup completes immediately.
+                    # Scenery and character HUD bars can share a node's colour.
+                    health.monitor_bar = (
+                        work or icon != "pickup" or label not in catalogue_names(item)
+                        or ground_resource(item) or item in TREE_PRODUCTS
+                    )
+                self.harvest(item, work, health, receipt, guard)
                 last_pick_frame = frame
                 guard_retried = False
                 reapproached = False
@@ -2998,6 +3823,9 @@ class Field:
                 except NodeReadTimeout:
                     self.log("下一点距离长时间未读清，先核对本批已采库存。", flush=True)
                     break
+                except BackgroundApproachUnavailable as exc:
+                    self.log(f"{exc}。先核对本批已采库存。", flush=True)
+                    break
                 except WorldMarkerLost:
                     self.log(
                         f"{item} 下一点标记丢失，先核对已确认的 {completed} 点及库存，"
@@ -3137,7 +3965,7 @@ class Field:
             self.log(
                 f"{item} {tracking}，先采脚边已核实的「{label}」。", flush=True
             )
-            self.harvest(item, work, health, receipt)
+            self.harvest(item, work, health, receipt, frame)
             self.check_batch_expiry(day, before_pick)
             verified = (
                 local.after_pick(self, sprite, health.observe_drops)
@@ -3301,7 +4129,7 @@ class Field:
             frame, _ = self.nav.wait({"world"})
             if health is not None:
                 health.observe_drops(frame)
-            if health is not None and not health.finished:
+            if health is not None and health.monitor_bar and not health.finished:
                 health.finished = health.depleted(health_bars(frame), time.monotonic())
                 if (
                     not health.finished
@@ -3605,7 +4433,7 @@ class Field:
                 (None, None) if covered else (guard, current_marker)
             )
             sibling = reached.get("sibling")
-            shrub = nonwood_shrub(item, observed.get("row"))
+            shrub = unrelated_shrub(item, observed.get("row"))
             if shrub:
                 evidence.pop("row", None)
             slots = sibling.slots if sibling else reached.get("same_rows")
@@ -3793,7 +4621,7 @@ class Field:
                     return frame, row[0] in ("axe", "pickaxe")
                 previous = row, marker
                 continue
-            shrub = item in ("硬木", "软木") and nonwood_shrub(item, row or self.resource_row(frame))
+            shrub = item in SHRUB_BLOCKED_ITEMS and unrelated_shrub(item, row or self.resource_row(frame))
             if shrub:
                 row = None
             if row:
@@ -3888,6 +4716,10 @@ class Field:
             observed["marker"] = current
         if same_close_marker(marker, current) and same_close_marker(origin, current):
             evidence["marker"] = [current.x, current.y, current.metres]
+        if getattr(self.g, "uses_aligned_pointer", False) is True:
+            offset = self.prompt_key_offset(frame)
+            if frame is guard or offset is None or self.prompt_key_offset(guard) != offset:
+                return evidence
         row = self.candidate_pick(frame, item, near=True)
         if row:
             if expected and not self.same_resource_row(frame, expected, observed=row):
@@ -3896,7 +4728,7 @@ class Field:
             guarded_row = self.candidate_pick(guard, item, near=True)
             if observed is not None:
                 observed["row"] = guarded_row or (
-                    self.resource_row(guard) if item in ("硬木", "软木") else None
+                    self.resource_row(guard) if item in SHRUB_BLOCKED_ITEMS else None
                 )
             if not guarded_row or row[0] != guarded_row[0]:
                 return evidence
@@ -3966,11 +4798,11 @@ class Field:
                     break
                 if (
                     not row
-                    and item in ("硬木", "软木")
-                    and item in SOURCE_OUTPUTS.get(candidate[1], ())
+                    and item in SHRUB_BLOCKED_ITEMS
+                    and (candidate[1] in catalogue_names(item) or item in SOURCE_OUTPUTS.get(candidate[1], ()))
                     and attempt < 5
                     and adjustments < 2
-                    and nonwood_shrub(item, self.resource_row(frame))
+                    and unrelated_shrub(item, self.resource_row(frame))
                     and self.select_prompt(frame, item, near=True, expected=candidate)
                 ):
                     adjustments += 1
@@ -4020,8 +4852,16 @@ class Field:
             reached["ambiguous_siblings"] = True
         return frame, work
 
-    def harvest(self, item, work, health, receipt):
-        self.g.hold("F", 0.10)
+    def harvest(self, item, work, health, receipt, selected_frame=None):
+        if getattr(self.g, "uses_aligned_pointer", False) is True:
+            # pick_guard (or LocalSibling.ready) has verified the selected
+            # resource and its physical row across independent world frames.
+            offset = self.prompt_key_offset(selected_frame)
+            if offset is None:
+                raise PickupPromptChanged(f"{item} 的选中交互行未能核实，未发送采集输入")
+            self.g.click(1642, 759 + offset)
+        else:
+            self.g.hold("F", 0.10)
         if work:
             self.wait_for_work(item, health, receipt)
         else:

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from merchant.engine import ReceiptPending, Runner
+from merchant.engine import BasicMaterialCancelled, ReceiptPending, Runner
 from merchant.ocr import OCR
 from merchant.store import Ledger
 from merchant.strategy import policy
@@ -18,7 +18,7 @@ class SaleDialogReplay(unittest.TestCase):
         cls.reader = Reader(OCR())
         cls.addClassCleanup(cls.reader.ocr.close)
         cls.frames = CalibrationFrames(
-            "sale-confirm", "sale-237-live", "sale-result", "sale-done"
+            "sale-confirm", "sale-237-live", "sale-237-cancel-0", "sale-result", "sale-done", "hub"
         )
 
     def setUp(self):
@@ -27,10 +27,10 @@ class SaleDialogReplay(unittest.TestCase):
         self.db = Ledger(Path(directory.name))
         self.addCleanup(self.db.db.close)
         self.game = Mock()
-        self.runner = Runner(self.game, self.reader, self.db, policy(), log=Mock())
+        self.runner = Runner(self.game, self.reader, self.db, policy({}), log=Mock())
         self.runner.facility.click = Mock()
         self.payload = dict(
-            name="闪锡矿", price=5, qty=7022, total=35110, week=0, balance=304919
+            name="密文环饰", price=5, qty=7022, total=35110, week=0, balance=304919
         )
         self.clock = 0.0
         self.enterContext(
@@ -58,58 +58,89 @@ class SaleDialogReplay(unittest.TestCase):
         covered.paste((230, 230, 230), (1590, 840, 1755, 928))
         self.assertIsNone(self.runner.sell_confirmation(covered))
 
-    def test_single_sale_handles_duplicate_frames_then_basic_material_reward_and_wallet(
+    def test_single_sale_handles_duplicate_frames_then_reward_and_wallet(
         self,
     ):
         stages = (
             "sale-confirm",
-            "sale-confirm",
-            "sale-237-live",
-            "sale-237-live",
             "sale-confirm",
             "sale-result",
             "sale-done",
         )
         self.game.frame.side_effect = [self.frames[k] for k in stages]
 
-        def state(frame, scroll):
+        def state(frame):
             if frame is self.frames["sale-done"]:
                 return dict(
                     scene="market", income=0, balance=340029, week=(35110, 10000000)
                 )
-            if frame is self.frames["sale-237-live"]:
-                return dict(
-                    scene="market", income=35110, week=(0, 10000000), balance=304919
-                )
             return {"scene": "unknown"}
 
-        with patch.object(self.reader, "read", side_effect=state):
+        with patch.object(self.reader, "sale_receipt", side_effect=state):
             self.runner.transact("sell", self.payload, (2110, 1165))
         self.assertEqual(
             self.runner.facility.click.call_args_list,
-            [call(2110, 1165), call(1670, 884), call(1670, 884), call(1280, 1200)],
+            [call(2110, 1165), call(1670, 884), call(1280, 1200)],
         )
         self.assertEqual(self.db.count("sell"), 1)
         self.assertIsNone(self.db.pending())
 
-    def test_same_basic_dialog_staying_open_is_clicked_only_once_and_times_out_pending(
-        self,
-    ):
-        self.game.frame.return_value = self.frames["sale-237-live"]
-        self.game.sleep.side_effect = lambda _: setattr(self, "clock", self.clock + 4)
-        with patch.object(self.reader, "read", return_value={"scene": "unknown"}):
-            with self.assertRaises(Stopped):
-                self.runner.transact("sell", self.payload, (2110, 1165))
+    def test_basic_material_warning_after_normal_confirmation_blocks_sale(self):
+        self.game.frame.side_effect = [
+            self.frames[name] for name in
+            ("sale-confirm", "sale-237-live", "sale-237-cancel-0", "sale-237-cancel-0")
+        ]
+        with self.assertRaises(BasicMaterialCancelled):
+            self.runner.transact("sell", self.payload, (2110, 1165))
         self.assertEqual(
             self.runner.facility.click.call_args_list,
-            [call(2110, 1165), call(1670, 884)],
+            [call(2110, 1165), call(1670, 884), call(1280, 884)],
         )
+        self.assertIsNone(self.db.pending())
+        self.assertEqual(self.db.count("sell"), 0)
+        self.assertEqual(self.db.db.execute("SELECT status FROM actions").fetchone()[0], "cancelled")
+
+    def test_warning_cancel_with_changed_wallet_does_not_clear_unverified_receipt(self):
+        self.game.frame.side_effect = [self.frames["sale-237-live"]] + [self.frames["sale-237-cancel-0"]] * 8
+        with self.assertRaises(ReceiptPending):
+            self.runner.transact("sell", dict(self.payload, balance=12), (2110, 1165))
+        self.assertEqual(self.runner.facility.click.call_args_list, [call(2110, 1165), call(1280, 884)])
         self.assertIsNotNone(self.db.pending())
+
+    def test_disabled_ore_cannot_start_a_sale_even_with_a_specific_name(self):
+        self.runner.cfg["sale_only"] = "闪锡矿"
+        self.runner.cfg["sell_minerals"] = False
+        with self.assertRaisesRegex(Stopped, "分类"):
+            self.runner.transact("sell", dict(self.payload, name="闪锡矿"), (2110, 1165))
+        self.runner.facility.click.assert_not_called()
+        self.assertIsNone(self.db.pending())
+
+    def test_enabled_ore_confirms_each_distinct_stage_once(self):
+        self.runner.cfg["sell_minerals"] = True
+        self.game.frame.side_effect = [
+            self.frames[name] for name in
+            ("sale-confirm", "sale-237-live", "sale-237-live", "sale-done")
+        ]
+        payload = dict(name="闪锡矿", week=7477, balance=13493, total=2016)
+        self.runner.transact("sell", payload, (2110, 1165))
+        self.assertEqual(self.runner.facility.click.call_args_list, [
+            call(2110, 1165), call(1670, 884), call(1670, 884),
+        ])
+        self.assertEqual(self.db.count("sell"), 1)
+
+    def test_recovery_returns_to_market_and_verifies_without_repeating_sale(self):
+        self.db.begin("sell", dict(name="密文环饰", week=7477, balance=13493, total=2016))
+        self.game.frame.return_value = self.frames["hub"]
+        self.runner.nav.go = Mock(return_value=self.frames["sale-done"])
+        self.runner.reconcile()
+        self.runner.nav.go.assert_called_once_with("market")
+        self.runner.facility.click.assert_not_called()
+        self.assertEqual(self.db.count("sell"), 1)
 
     def test_preexisting_pending_sale_is_not_confirmed_from_warning_alone(self):
         self.db.begin("sell", self.payload)
         self.game.frame.return_value = self.frames["sale-237-live"]
-        with self.assertRaises(ReceiptPending):
+        with self.assertRaisesRegex(ReceiptPending, "应收 35110"):
             self.runner.reconcile()
         self.runner.facility.click.assert_not_called()
         self.assertIsNotNone(self.db.pending())

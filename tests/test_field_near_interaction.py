@@ -415,6 +415,47 @@ class NearWoodReplay(unittest.TestCase):
         self.assertFalse(self.f.select_prompt(self.other, "硬木", near=True))
         self.g.wheel.assert_not_called()
 
+    def test_flax_behind_a_shrub_approaches_or_sidesteps_until_flax_is_selected(self):
+        occluded = Image.new("RGB", self.other.size, (65, 72, 61))
+        with Image.open(ROOT / "tests/fixtures/flax-marker-covering-shrub.webp") as actual:
+            occluded.paste(actual, (1390, 714))
+        self.assertTrue(self.f.selected_prompt_key(occluded))
+        self.assertIsNone(self.f.resource_row(occluded))
+        shrub = self.other.copy()
+        shrub.paste(self.xinye.crop((1520, 869, 1910, 939)), (1520, 725))
+        self.assertEqual(self.f.resource_row(shrub), ("pickup", "灌木"))
+        for distance, movement, scene in ((4, "W", occluded), (1, "D", shrub)):
+            with self.subTest(metres=distance):
+                self.metres, self.x = distance, 295
+                self.g.reset_mock()
+                self.nav.wait.side_effect = lambda *_: (
+                    self.other if self.g.hold.called else scene, "world"
+                )
+                self.g.turn.side_effect = lambda dx, _dy: setattr(self, "x", self.x - dx)
+                reached = self.f.approach("月麻", self.sprite, pick=True)
+                self.assertTrue(reached["named"])
+                self.assertEqual(reached["candidate"], ("pickup", "月麻"))
+                self.assertEqual([c.args[0] for c in self.g.hold.call_args_list], [movement])
+                self.assertTrue(self.g.turn.called)
+                self.f.takeoff.assert_not_called()
+
+    def test_flax_moves_below_a_shrub_while_confirming_the_next_pick(self):
+        mixed = self.other.copy()
+        row_box = (1520, 725, 1910, 795)
+        mixed.paste(self.other.crop(row_box), (1520, 797))
+        mixed.paste(self.xinye.crop((1520, 869, 1910, 939)), row_box[:2])
+        self.metres = 4
+        self.nav.wait.side_effect = lambda *_: (
+            self.other if self.g.wheel.called else mixed, "world"
+        )
+        reached = dict(prompt=True, named=True, candidate=("pickup", "月麻"),
+                       candidate_marker=Marker(1280, 1165, 4))
+        _frame, work = self.f.pick_prompt("月麻", reached, self.sprite)
+        self.assertFalse(work)
+        self.assertEqual(reached["pick_row"], ("pickup", "月麻"))
+        self.g.wheel.assert_called_once_with(-1)
+        self.g.hold.assert_not_called()
+
     def test_existing_softwood_axe_interaction_still_uses_its_nearby_badge(self):
         self.assertFalse(self.f.prompt(self.unnamed_wood, "软木"))
         self.assertTrue(self.f.prompt(self.unnamed_wood, "软木", near=True))
@@ -750,7 +791,7 @@ class NearWoodReplay(unittest.TestCase):
         self.f.db.begin.return_value = 164
         self.f.db.finish.side_effect = lambda *a: events.append(("库存", self.stock))
 
-        def harvest(item, work, health, receipt):
+        def harvest(item, work, health, receipt, selected_frame=None):
             if not work:
                 self.assertEqual(self.metres, 6)
                 events.append(("试采月麻", self.stock))

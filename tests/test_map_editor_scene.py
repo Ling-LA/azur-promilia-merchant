@@ -51,12 +51,20 @@ class MapPinEditorReplay(unittest.TestCase):
         self.assertEqual(self.game.hold.call_args_list, [call("ESC", 0.10)])
         self.game.click.assert_not_called()
 
-    def test_persistent_editor_cannot_trigger_creation_or_another_escape(self):
+    def test_persistent_editor_tries_the_map_key_once_without_clicking_editor(self):
         self.game.frame.return_value = normalize_frame(self.original)
         with patch("merchant.navigation.time.monotonic", side_effect=count(0, 1)):
             with self.assertRaises(SceneUnavailable):
                 self.nav.go("map")
-        self.game.hold.assert_called_once_with("ESC", 0.10)
+        self.assertEqual(self.game.hold.call_args_list, [call("ESC", 0.10), call("M", 0.10)])
+        self.game.click.assert_not_called()
+
+    def test_map_toggle_can_return_a_stuck_editor_to_the_world(self):
+        editor = normalize_frame(self.original)
+        world = self.sample("world.png")
+        self.game.frame.side_effect = lambda: world if self.game.hold.call_count == 2 else editor
+        self.assertIs(self.nav.go("world"), world)
+        self.assertEqual(self.game.hold.call_args_list, [call("ESC", 0.10), call("M", 0.10)])
         self.game.click.assert_not_called()
 
     def test_opening_map_from_world_can_reveal_a_previous_editor(self):

@@ -1,4 +1,5 @@
 import copy
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,13 +7,106 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from merchant.engine import Runner, verified
+from merchant.engine import Runner, identity, verified
 from merchant.facility import Unavailable
 from merchant.ocr import OCR
 from merchant.store import Ledger
 from merchant.strategy import policy
 from merchant.vision import ROOT, Reader, order_boxes
 from merchant.window import normalize_frame
+
+
+class CommissionMaterialTests(unittest.TestCase):
+    def identify(self, title, hint, material, *, index=0, blank=False, conflicting=False):
+        needs = [dict(item="", have=0, want=29, center=1462, y=622)]
+        if index:
+            needs.insert(0, dict(item="软木", have=10, want=11, center=1350, y=622))
+        card = dict(slot=1, name=title, reward=160000, tier="高级", state="材料不足", needs=needs)
+        state = dict(scene="orders", orders=[card], quota=(1, 15), refresh=5)
+        runner = Mock()
+        runner.locate_order.return_value = state
+        runner.r.read.return_value = state
+        runner.facility.scene.return_value = runner.nav.scene.return_value = "details"
+        runner.nav.wait.side_effect = [("detail", "details"), ("after", "orders")]
+        runner.r.fields.return_value = {"name": material}
+        runner.nav.labels.side_effect = [
+            [(material, (1200, 512))],
+            [("另一物品" if conflicting else material, (1200, 512))],
+        ]
+        icon = Image.new("RGB", (66, 65), "white")
+        if not blank:
+            icon.paste("brown", (18, 18, 47, 48))
+        runner.r.order_item_picture.return_value = icon
+        resolved = Runner.identify_order_material(runner, state, card, hint, index)
+        if conflicting or blank:
+            self.assertFalse(resolved)
+            runner.r.remember_order_item.assert_not_called()
+        else:
+            self.assertEqual(resolved, material)
+            runner.r.remember_order_item.assert_called_once_with(material, icon)
+        self.assertEqual(runner.nav.click.call_args_list[0].args, (1462, 622))
+
+    def test_special_title_and_abbreviation_use_the_actual_detail_name(self):
+        self.identify("高级皮革工艺品", None, "皮革制品")
+        self.identify("首饰盒大量委托", "首饰盒", "雕花首饰盒")
+
+    def test_second_material_is_verified_individually(self):
+        self.identify("工坊大采购", None, "皮革制品", index=1)
+
+    def test_unreadable_or_conflicting_detail_does_not_teach_a_new_icon(self):
+        self.identify("高级皮革工艺品", None, "皮革制品", blank=True)
+        self.identify("首饰盒大量委托", "首饰盒", "雕花首饰盒", conflicting=True)
+
+
+class SameOrderRefreshReceiptTests(unittest.TestCase):
+    def setUp(self):
+        card = dict(
+            slot=0, name="高级皮革工艺品", reward=160000, tier="高级", reward_up=True,
+            state="材料不足", refreshable=True,
+            needs=[dict(item="拼色皮革风景画", have=0, want=35)],
+        )
+        self.payload = dict(
+            slot=0, card=card, remaining=5, balance=596328, quota=[3, 15],
+            order_card=json.dumps(identity(card), ensure_ascii=False), board_scroll=0,
+        )
+        self.state = dict(
+            scene="orders", refresh=4, balance=596328, quota=(3, 15),
+            orders=[copy.deepcopy(card), dict(card, slot=1), dict(card, slot=2)],
+        )
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.db = Ledger(Path(tmp))
+        self.addCleanup(self.db.db.close)
+        self.runner = Runner(Mock(), Mock(), self.db, {}, log=Mock())
+
+    def test_328_records_one_spent_free_use_without_repeating_the_click(self):
+        self.db.begin("refresh", self.payload)
+        self.runner.r.read.side_effect = [self.state, copy.deepcopy(self.state)]
+        self.runner.reconcile()
+        self.assertIsNone(self.db.pending())
+        detail = self.db.db.execute("SELECT detail FROM actions").fetchone()[0]
+        self.assertIn("免费刷新 5 → 4", detail)
+        self.assertIn("仍显示「高级皮革工艺品」及相同材料", detail)
+        self.assertEqual(self.db.count("refresh"), 1)
+        self.assertEqual(self.runner.g.frame.call_count, 2)
+        self.runner.g.click.assert_not_called()
+
+    def test_single_counter_change_without_complete_matching_observations_is_insufficient(self):
+        card = self.state["orders"][0]
+        for field, value in [
+            ("refresh", 5), ("refresh", 3), ("refresh", None),
+            ("quota", None), ("quota", (4, 15)), ("balance", None), ("balance", 596329),
+            ("orders", self.state["orders"][:2]), ("orders", [card, card, card]),
+            ("orders", [dict(card, refreshable=False), *self.state["orders"][1:]]),
+            ("orders", [dict(card, tier="中级"), *self.state["orders"][1:]]),
+            ("orders", [dict(card, needs=[dict(item="拼色皮革风景画", have=1, want=35)]),
+                        *self.state["orders"][1:]]),
+        ]:
+            with self.subTest(field=field, value=value):
+                self.assertFalse(verified("refresh", self.payload, dict(self.state, **{field: value})))
+        self.assertFalse(verified("refresh", dict(self.payload, order_card=None), self.state))
+        self.runner.r.read.return_value = dict(self.state, refresh=3)
+        self.assertFalse(self.runner.receipt_matches("refresh", self.db.day, self.payload, self.state))
+        self.assertFalse(self.runner.receipt_matches("refresh", "1999-01-01", self.payload, self.state))
 
 
 class SparseRefreshReplay(unittest.TestCase):

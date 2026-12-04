@@ -3,6 +3,7 @@
 import contextlib
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -15,7 +16,9 @@ import tkinter as tk
 from tkinter import messagebox
 from uuid import uuid4
 
+from merchant.features import BACKGROUND_AVAILABLE, BACKGROUND_DISABLED
 from merchant.strategy import policy, saved_settings
+from merchant.panel_background import PanelBackground
 from merchant.task_events import record_steps, step
 from merchant.ui_activity import (
     ActivityState,
@@ -55,6 +58,14 @@ def worker(folder):
     from merchant.updater import application_session
 
     os.environ["MERCHANT_STOP_FILE"] = str(folder / "stop")
+    background_job = (
+        (folder / "panel-background").is_file()
+        or os.environ.get("MERCHANT_PANEL_PRESENTATION") == "1"
+    )
+    if BACKGROUND_AVAILABLE and background_job:
+        os.environ["MERCHANT_PANEL_PRESENTATION"] = "1"
+    else:
+        os.environ.pop("MERCHANT_PANEL_PRESENTATION", None)
     with (
         application_session(ROOT),
         worker_presence(folder),
@@ -64,6 +75,8 @@ def worker(folder):
         record_steps(log),
     ):
         try:
+            if background_job and not BACKGROUND_AVAILABLE:
+                raise ValueError(BACKGROUND_DISABLED)
             args = json.loads((folder / "args.json").read_text(encoding="utf-8"))
             step("启动任务", COMMANDS.get(args[0], args[0]))
             from merchant_tool import main
@@ -76,6 +89,8 @@ def worker(folder):
                 cfg = json.loads(snapshot)
                 if not isinstance(cfg, dict):
                     raise ValueError("任务策略快照应为对象")
+                if cfg.get("background_run") and not BACKGROUND_AVAILABLE:
+                    raise ValueError(BACKGROUND_DISABLED)
                 main(args, cfg=cfg)
             print(f"[{datetime.now():%H:%M:%S}] 任务完成", flush=True)
         except Exception as err:
@@ -143,7 +158,11 @@ class Panel(Dashboard):
         try:
             with settings_write_lock():
                 cfg = self.read_settings()
-                cfg["game_entry"] = str(path)
+                if path.name.lower() == "azurpromilia.exe":
+                    cfg["game_client"] = str(path)
+                else:
+                    cfg["game_entry"] = str(path)
+                    cfg.pop("game_client", None)
                 self.persist(cfg)
         except (OSError, ValueError) as error:
             self.status.set(f"启动入口保存失败 · {error}")
@@ -152,20 +171,28 @@ class Panel(Dashboard):
         return path
 
     def launch_game(self):
-        from merchant.game_launch import game_entry, game_open, launch
+        from merchant.game_launch import configured_entry, game_open
+        from merchant.game_login import launch_from_panel
 
         if game_open():
             self.status.set("游戏窗口已打开")
             return
-        entry = game_entry(self.read_settings().get("game_entry")) or self.choose_game_entry()
+        cfg = self.read_settings()
+        entry = configured_entry(cfg)
         if not entry:
-            return
+            if not self.choose_game_entry():
+                return
+            cfg = self.read_settings()
+            entry = configured_entry(cfg)
+            if not entry:
+                self.status.set("未找到已保存的游戏启动入口")
+                return
         self.launch_button.configure(state="disabled")
         messages = SimpleQueue()
 
         def run():
             try:
-                result = launch(entry, lambda msg: messages.put((False, msg)))
+                result = launch_from_panel(entry, cfg, lambda msg: messages.put((False, msg)))
             except Exception as error:
                 result = f"启动游戏未完成 · {error}"
             messages.put((True, result))
@@ -185,6 +212,7 @@ class Panel(Dashboard):
     def __init__(self, root, *, jobs_dir=None, discover=True):
         self.jobs_dir = Path(jobs_dir) if jobs_dir is not None else ROOT / "data/jobs"
         self.proc = self.folder = self.tail = None
+        self.minimized_for_task = False
         self.started = None
         self.activity = ActivityState()
         self.presenter = LogPresenter(self.activity)
@@ -202,7 +230,12 @@ class Panel(Dashboard):
         self.save_timer = None
         self.dirty = set()
         self.syncing_settings = False
+        self.background_owner = PanelBackground()
+        self.syncing_background = False
+        self.resume_in_background = None
+        self.active_command = None
         super().__init__(root, self.read_settings())
+        self.background_switch.trace_add("write", self.toggle_background)
         root.bind("<FocusIn>", self.on_settings_focus, add="+")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>", self.on_destroy, add="+")
@@ -263,6 +296,9 @@ class Panel(Dashboard):
             raise ValueError("材料序号应为 1 或 2")
         if key == "ui_produce_count" and value < 1:
             raise ValueError("制作数量至少为 1")
+        # This entry saves on every edit. Keep spaces while the user types a name.
+        if key == "sale_only":
+            return value
         return value.strip() if isinstance(value, str) else value
 
     def updated_settings(self, cfg, keys):
@@ -298,6 +334,7 @@ class Panel(Dashboard):
         if isinstance(self.settings_vars[key], tk.BooleanVar) or key in {
             "gather_targets",
             "food_recipe",
+            "sale_only",
         }:
             self.save()
         else:
@@ -332,6 +369,75 @@ class Panel(Dashboard):
         except (ValueError, OSError) as err:
             self.status.set(f"自动保存失败 · {err}")
 
+    def toggle_background(self, *_):
+        if self.syncing_background:
+            return
+        if not BACKGROUND_AVAILABLE:
+            self.show_background(False, "已禁用", BACKGROUND_DISABLED)
+            return
+        from merchant.window import user32
+
+        if self.background_switch.get():
+            if self.background_owner.status.phase == "stopping":
+                self.refresh_background()
+                return
+            if not self.background_run.get():
+                self.background_run.set(True)
+            if "background_run" in self.dirty:
+                self.show_background(False, "开启后台", "后台设置保存失败，请重试。")
+                return
+            panel_hwnd = user32.GetAncestor(self.root.winfo_id(), 2)
+            self.background_owner.enable(panel_hwnd)
+        else:
+            self.resume_in_background = None
+            self.background_owner.disable()
+            if self.background_run.get():
+                self.background_run.set(False)
+        self.refresh_background()
+
+    def show_background(self, enabled, action, message):
+        if self.background_switch.get() != enabled:
+            self.syncing_background = True
+            try:
+                self.background_switch.set(enabled)
+            finally:
+                self.syncing_background = False
+        if self.background_action.get() != action:
+            self.background_action.set(action)
+        if self.background_note.get() != message:
+            self.background_note.set(message)
+
+    def refresh_background(self):
+        if not BACKGROUND_AVAILABLE:
+            return self.background_owner.status
+        if self.background_owner.wanted and not self.background_run.get():
+            self.resume_in_background = None
+            self.background_owner.disable()
+        if (self.background_owner.wanted and self.busy and self.proc is not None and not self.stopping
+                and self.background_owner.status.phase in {"waiting", "starting"}
+                and self.active_command != "pending" and self.folder
+                and not (self.folder / "panel-background").exists()):
+            # Only hand off a worker launched by this panel. Its normal stop
+            # path releases held input. Never replay a finite write.
+            self.cancel()
+            if not self.stopping:
+                self.background_owner.disable()
+                self.background_run.set(False)
+                self.show_background(False, "开启后台", "当前任务尚未释放输入，请重试。")
+                return self.background_owner.status
+            if self.active_command in {"scan", "watch"}:
+                self.resume_in_background = self.active_command
+        was_wanted = self.background_owner.wanted
+        status = self.background_owner.poll(task_active=self.busy, external=self.busy and self.proc is None)
+        if status.phase == "error":
+            self.resume_in_background = None
+            if was_wanted and self.background_run.get():
+                self.background_run.set(False)
+        action = {"waiting":"取消开启", "starting":"取消开启", "ready":"关闭后台", "stopping":"正在恢复"}.get(status.phase, "开启后台")
+        self.show_background(self.background_owner.wanted, action, status.message or
+                             "开启后立即收起游戏并静音。任务之间保持收起，关闭后台即可恢复。")
+        return status
+
     def start(self, command):
         if self.busy:
             return
@@ -351,8 +457,19 @@ class Panel(Dashboard):
             self.cancel_save_timer()
             self.dirty.clear()
             self.status.set("设置已自动保存")
+            if command != "pending":
+                state = self.refresh_background()
+                if cfg.get("background_run") and state.phase != "ready":
+                    self.select_page("background")
+                    if state.phase == "off":
+                        self.background_note.set("请先点击「开启后台」。游戏收起后即可启动后台任务。")
+                    return
+                if state.phase == "stopping":
+                    return
             folder = self.jobs_dir / uuid4().hex
             folder.mkdir(parents=True)
+            if command != "pending" and cfg.get("background_run"):
+                (folder / "panel-background").touch()
             (folder / "args.json").write_text(
                 json.dumps(args, ensure_ascii=False), encoding="utf-8"
             )
@@ -361,20 +478,27 @@ class Panel(Dashboard):
             )
             process = spawn_worker(folder, elevated=command != "pending")
             self.bind_job(folder, args, process)
-            if self.minimize.get() and command != "pending":
+            if command != "pending" and cfg.get("background_run"):
+                self.select_page("background")
+            if self.minimize.get() and command != "pending" and not cfg.get("background_run"):
                 self.root.iconify()
+                self.minimized_for_task = True
         except (ValueError, OSError) as err:
             messagebox.showerror("无法启动任务", str(err), parent=self.root)
 
     def bind_job(self, folder, args, process=None):
         self.folder, self.proc = folder, process
+        self.active_command = args[0]
+        self.minimized_soak = args[0] == "minimized-soak"
+        self.elapsed_title.set("连续驻留" if self.minimized_soak else "运行时长")
+        self.check_title.set("最近采样" if self.minimized_soak else "下次检查")
         self.tail = LogTail(folder / "log.txt", recent=process is None)
         self.loading_history = process is None
         self.activity = ActivityState()
         self.presenter = LogPresenter(self.activity, command=args[0])
         self.last_elapsed = -1
         elapsed = 0
-        if process is None:
+        if process is None and not self.minimized_soak:
             try:
                 elapsed = max(0, time.time() - (folder / "args.json").stat().st_mtime)
             except OSError:
@@ -399,6 +523,8 @@ class Panel(Dashboard):
             state="normal" if (folder / "log.txt").is_file() else "disabled"
         )
         self.set_busy(True)
+        if self.minimized_soak:
+            self.show_minimized_soak(finished=False)
         self.next_lookup = time.monotonic() + 3
 
     def open_log(self):
@@ -413,7 +539,6 @@ class Panel(Dashboard):
         entries = self.tail.read(final=final)
         if entries:
             self.log_file.configure(state="normal")
-            was_at_end = self.log.yview()[1] >= 0.9999
             self.log.configure(state="normal")
             segments = []
             for entry in entries:
@@ -444,7 +569,7 @@ class Panel(Dashboard):
                 self.log.delete("1.0", f"{lines - 2000 + 1}.0")
             self.log.configure(state="disabled")
             self.refresh_log_placeholder()
-            if was_at_end:
+            if segments:
                 self.follow_latest()
             self.stage.set(self.activity.phase)
             if not self.stopping:
@@ -539,6 +664,60 @@ class Panel(Dashboard):
                 f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
             )
 
+    def show_minimized_soak(self, *, finished):
+        try:
+            sample = json.loads((self.folder / "status.json").read_text(encoding="utf-8-sig"))
+            if not isinstance(sample, dict):
+                raise ValueError("invalid status")
+            sampled_at = datetime.fromisoformat(sample["updated_at"])
+            stale = time.time() - sampled_at.timestamp() > 45
+            phase = sample["phase"]
+            if not isinstance(phase, str):
+                raise ValueError("invalid phase")
+            duration = sample["current_s"]
+            if type(duration) not in (float, int) or duration < 0 or not math.isfinite(duration):
+                raise ValueError("invalid duration")
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            self.last_elapsed = -1
+            self.elapsed.set("—")
+            self.next_check.set("—")
+            self.stage.set("缺少观测记录" if finished else "等待观测记录")
+            self.badge.set("已结束" if finished else "等待中")
+            if self.stopping and not finished:
+                self.badge.set("正在停止")
+            self.task_detail.set("尚无可读的窗口、静音及业务观测结果。")
+        else:
+            self.show_elapsed(int(duration))
+            self.next_check.set(sampled_at.strftime("%H:%M:%S"))
+            if phase == "completed":
+                stage, badge = "驻留观测完成", "已完成"
+            elif phase in {"stopped", "failed"}:
+                stage = badge = "已停止" if phase == "stopped" else "已失败"
+            elif finished:
+                stage, badge = "观测进程已结束", "已结束"
+            elif self.stopping:
+                stage = badge = "正在停止"
+            elif stale:
+                stage, badge = "等待新采样", "等待中"
+            elif phase == "running" and duration > 0:
+                stage, badge = "监测最小化窗口", "运行中"
+            else:
+                stage, badge = "等待驻留条件", "等待中"
+            self.stage.set(stage)
+            self.badge.set(badge)
+            window = "窗口状态未知"
+            if isinstance(sample.get("game_minimized"), bool):
+                window = "已最小化" if sample["game_minimized"] else "未最小化"
+            audio = "静音状态未知"
+            if isinstance(sample.get("game_muted"), bool):
+                audio = "已静音" if sample["game_muted"] else "未确认静音"
+            business = "接单及采集已验证" if sample.get("business_success") is True else "接单及采集尚未验证成功"
+            detail = f"采样时游戏{window} · {audio} · {business}"
+            if phase in {"stopped", "failed"} and sample.get("reason"):
+                detail += f" · {sample['reason']}"
+            self.task_detail.set(detail)
+        self.progress_line.grid()
+
     def poll(self):
         self.sync_workers()
         if self.busy:
@@ -548,9 +727,12 @@ class Panel(Dashboard):
                 self.poll_log(final=done)
             except OSError as err:
                 self.stage.set(f"暂时无法读取日志 · {err.strerror or err}")
-            elapsed = max(0, int(time.monotonic() - self.started))
-            self.show_elapsed(elapsed)
-            if done and self.tail.at_eof:
+            finished = done and self.tail.at_eof
+            if self.minimized_soak:
+                self.show_minimized_soak(finished=finished)
+            else:
+                self.show_elapsed(max(0, int(time.monotonic() - self.started)))
+            if finished and not self.minimized_soak:
                 stopped = (
                     self.stopping
                     or self.activity.phase == "已停止"
@@ -576,11 +758,15 @@ class Panel(Dashboard):
                         else "工作进程已结束。"
                     )
                     self.progress_line.grid()
+            if finished:
                 owned = self.proc is not None
+                if self.resume_in_background and (code == 0 or self.activity.phase != "已停止"):
+                    self.resume_in_background = None
                 self.proc = None
                 self.set_busy(False)
-                if owned and self.minimize.get() and self.root.state() == "iconic":
+                if owned and self.minimized_for_task and self.minimize.get() and self.root.state() == "iconic":
                     self.root.deiconify()
+                self.minimized_for_task = False
         self.check_worker()
 
     def tick(self):
@@ -588,6 +774,10 @@ class Panel(Dashboard):
         try:
             self.show_date()
             self.poll()
+            state = self.refresh_background()
+            if self.resume_in_background and not self.busy and state.phase == "ready":
+                command, self.resume_in_background = self.resume_in_background, None
+                self.start(command)
         finally:
             if self.root.winfo_exists():
                 self.timer = self.root.after(350 if self.busy else 850, self.tick)
@@ -605,12 +795,14 @@ class Panel(Dashboard):
 
     def on_destroy(self, event):
         if event.widget is self.root:
+            self.background_owner.disable()
             self.cancel_save_timer()
             if self.timer is not None:
                 self.root.after_cancel(self.timer)
                 self.timer = None
 
     def close(self):
+        self.background_owner.disable()
         self.save()
         if self.proc is not None:
             self.cancel()

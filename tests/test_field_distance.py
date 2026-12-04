@@ -1,13 +1,17 @@
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
+from PIL import Image
 
 from merchant.field import (
     ApproachDistance,
+    BatchCheckpoint,
     Field,
     Marker,
     NavigationStall,
+    NodeProgress,
     horizontal_turn,
 )
 from merchant.window import FocusLost, StopRequested
@@ -28,6 +32,19 @@ class FieldDistanceReplay(unittest.TestCase):
     def sequence(self, values):
         frames = [Marker(1270, 710, n) for n in values]
         self.field.marker = Mock(side_effect=[*frames, StopRequested("回放结束")])
+
+    def test_two_digit_wall_ranges_are_not_shortened_to_the_final_digit(self):
+        sprite = Mock()
+        sprite.matches.return_value = [(0, 1300, 675)]
+        self.field.r.ocr.words.return_value = [("9m", 0, 0, 10, 10)]
+        with Image.open(Path(__file__).parent / "fixtures/flax-rock-range.png") as strips:
+            for row, value in enumerate((99, 98)):
+                frame = Image.new("RGB", (2560, 1440))
+                frame.paste(strips.crop((0, row * 135, 156, (row + 1) * 135)), (1222, 615))
+                with self.subTest(value=value):
+                    self.assertEqual(self.field.marker(frame, sprite), Marker(1300, 675, value))
+                    with patch.object(self.field, "digits", {"0": np.zeros((24, 16))}):
+                        self.assertIsNone(self.field.marker(frame, sprite).metres)
 
     def test_failed_takeoff_under_tree_walks_to_same_marker_without_remounting(self):
         f = self.field
@@ -165,6 +182,108 @@ class FieldDistanceReplay(unittest.TestCase):
         ):
             self.assertEqual(horizontal_turn(offset, previous, distance, prompt), 95)
         self.assertEqual(horizontal_turn(-825, -830, 145, False), -260)
+
+    def test_stationary_turn_keeps_confirmed_range_when_edge_digits_disappear(self):
+        self.field.marker = Mock(side_effect=[
+            Marker(2100, 720, 19), Marker(2097, 720, 19),
+            Marker(2098, 720, None), StopRequested("回放结束"),
+        ])
+        with self.assertRaises(StopRequested):
+            self.field.approach("月麻", Mock(), flight=False)
+        self.assertEqual([c.args[0] for c in self.field.g.turn.call_args_list], [95, 260, 260])
+        self.field.g.hold.assert_not_called()
+
+    def test_near_handoff_to_flax_below_a_flying_mount_lands_before_walking(self):
+        for metres, dy in ((5, 383), (3, 469), (1, 469)):
+            with self.subTest(metres=metres):
+                f = self.field
+                f.land.reset_mock()
+                f.flying.side_effect = lambda frame: not f.land.called
+                f.prompt.side_effect = lambda *args, **kwargs: f.land.called
+                f.marker = Mock(return_value=Marker(1314, 720 + dy, metres))
+                reached = f.approach("月麻", object(), pick=True)
+                self.assertTrue(reached["prompt"])
+                f.land.assert_called_once()
+                f.takeoff.assert_not_called()
+                f.g.hold.assert_not_called()
+
+    def test_four_metre_handoff_waits_for_same_marker_before_dismounting(self):
+        f = self.field
+        settled = False
+        blanks = 2
+
+        def sleep(seconds):
+            nonlocal settled
+            if seconds == 0.45:
+                settled = True
+
+        def marker(*args):
+            nonlocal blanks
+            if settled and blanks:
+                blanks -= 1
+                return Marker(1302, 905, None)
+            return Marker(1302, 905, 4)
+
+        f.g.sleep.side_effect = sleep
+        f.marker = Mock(side_effect=marker)
+        f.prompt.side_effect = lambda *a, **k: f.land.called
+        reached = f.approach("月麻", object(), flight=False, pick=True)
+        self.assertTrue(reached["named"])
+        self.assertTrue(settled)
+        self.assertEqual(blanks, 0)
+        f.land.assert_called_once()
+        f.detour.assert_not_called()
+
+    def test_grounded_near_obstruction_uses_settled_prompt_or_one_lateral_step(self):
+        for appears in ("settled", "side", "never"):
+            with self.subTest(appears=appears):
+                f = Field(Mock(), Mock(), Mock())
+                f.nav.wait.return_value = (Mock(), "world")
+                f.flying = Mock(return_value=False)
+                f.land = Mock()
+                f.select_prompt = Mock(return_value=False)
+                f.marker = Mock(return_value=Marker(1282, 905, 4))
+                actions = set()
+
+                def sleep(seconds):
+                    if seconds == 0.45:
+                        actions.add("settled")
+
+                def hold(keys, *args):
+                    if keys == "D":
+                        actions.add("side")
+
+                f.g.sleep.side_effect = sleep
+                f.g.hold.side_effect = hold
+                f.prompt = Mock(side_effect=lambda *a, **k: appears in actions)
+                if appears == "never":
+                    with self.assertRaises(NavigationStall):
+                        f.approach("月麻", object(), flight=False, pick=True)
+                else:
+                    self.assertTrue(f.approach("月麻", object(), flight=False, pick=True)["named"])
+                keys = [call.args[0] for call in f.g.hold.call_args_list]
+                self.assertEqual(keys.count("D"), int(appears != "settled"))
+                self.assertNotIn("F", keys)
+                f.land.assert_not_called()
+
+    def test_changed_near_marker_after_stop_cancels_local_adjustment(self):
+        f = self.field
+        changed = iter([Marker(1610, 905, 4), StopRequested("回放结束")])
+
+        def read(*args):
+            if any(c.args == (0.45,) for c in f.g.sleep.call_args_list):
+                following = next(changed)
+                if isinstance(following, StopRequested):
+                    raise following
+                return following
+            return Marker(1302, 905, 4)
+
+        f.marker = Mock(side_effect=read)
+        with self.assertRaises(StopRequested):
+            f.approach("月麻", object(), flight=False, pick=True)
+        f.land.assert_not_called()
+        keys = [call.args[0] for call in f.g.hold.call_args_list]
+        self.assertNotIn("D", keys)
 
     def test_long_flight_with_dropped_leading_digit_triggers_no_detours(self):
         # First approach to 月麻 in the Nov 30 soak after the second drum order.
@@ -389,3 +508,38 @@ class FieldDistanceReplay(unittest.TestCase):
             observed = history.read(n, 0.22 + i)
         self.assertTrue(history.rebased)
         self.assertEqual(observed, 941)
+
+    def test_29m_after_a_long_unreadable_stalled_stride_rejects_one_129m_spike(self):
+        ranges = ApproachDistance({3, 4, 6, 8})
+        ranges.read(29, 0)
+        self.assertEqual(ranges.read(29, 0), 29)
+        for i in range(1, 32):
+            self.assertIsNone(ranges.read(None, i * 0.22))
+        for i, reading in enumerate((129, None, 129, 129, None)):
+            self.assertIsNone(ranges.read(reading, 7 + i * 0.22))
+            self.assertFalse(ranges.rebased)
+        self.assertEqual(ranges.read(28, 8.4), 28)
+
+    def test_inward_jump_after_pushing_against_a_wall_needs_consecutive_reads(self):
+        ranges = ApproachDistance({3, 4, 6, 8})
+        ranges.read(98, 0)
+        self.assertEqual(ranges.read(98, 0), 98)
+        self.assertIsNone(ranges.read(9, 4.0))
+        self.assertIsNone(ranges.read(None, 4.2))
+        self.assertIsNone(ranges.read(9, 4.4))
+        self.assertEqual(ranges.read(99, 4.6), 99)
+        self.assertIsNone(ranges.read(40, 8.0))
+        self.assertEqual(ranges.read(38, 8.2), 38)
+
+    def test_verified_larger_range_restarts_progress_without_extending_batch_deadline(self):
+        ranges = ApproachDistance({3, 4, 6, 8})
+        progress = NodeProgress(28)
+        samples = ((0, 29, 0), (0.2, 29, 0), (19, None, 6), (20, 129, 6.2),
+                   (21, 129, 6.4), (22, 128, 6.6))
+        for now, raw, travel in samples:
+            with patch("merchant.field.time.monotonic", return_value=now):
+                distance = ranges.read(raw, travel)
+                progress.observe(distance, travel, rebased=ranges.rebased)
+        self.assertEqual((progress.best, progress.since), (128, 22))
+        with patch("merchant.field.time.monotonic", return_value=28), self.assertRaises(BatchCheckpoint):
+            progress.observe(125, 7.6)

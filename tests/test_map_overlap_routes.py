@@ -4,6 +4,7 @@ from unittest.mock import Mock, call, patch
 from PIL import Image
 
 from merchant.field import Field, FieldTargetUnavailable
+from merchant.map_overlap import OverlapRow
 from merchant.map_target import pin_action
 from merchant.navigation import Navigation
 from merchant.nearby import MapResource
@@ -46,6 +47,7 @@ class OverlapRouteReplay(unittest.TestCase):
             self.popup,
             self.free,
             self.free,
+            self.free,
             catalog,
             catalog,
             catalog,
@@ -55,7 +57,7 @@ class OverlapRouteReplay(unittest.TestCase):
         self.assertEqual(state["name"], "月麻")
         self.assertTrue(state["owned"].isdigit())
         self.g.hold.assert_called_once_with("ESC", 0.1)
-        self.g.click.assert_called_once_with(2467, 955)
+        self.g.click.assert_called_once_with(2469, 953)
 
     def test_named_material_picks_second_row_and_reads_its_detail(self):
         self.g.frame.side_effect = [self.popup, self.resource]
@@ -74,12 +76,14 @@ class OverlapRouteReplay(unittest.TestCase):
         self.g.click.assert_called_once_with(1280, 720)
 
     def test_excluded_node_in_the_open_list_is_closed_without_a_click(self):
-        self.g.frame.side_effect = [self.popup, self.popup, self.free] + [self.free] * 7
+        self.g.frame.side_effect = (
+            [self.popup, self.popup, self.free] + [self.free] * 7 + [self.image("world.png")]
+        )
         travel = MapEscape(self.nav, Mock())
         travel.finder.find = Mock(return_value=[])
         with self.assertRaises(NoAlternativeWaypoint):
             travel.relocate(excluded={"帝那图姆·简易节点"})
-        self.g.hold.assert_called_once_with("ESC", 0.1)
+        self.assertEqual(self.g.hold.call_args_list, [call("ESC", 0.1), call("ESC", 0.1)])
         self.g.click.assert_not_called()
 
     def test_travel_only_picks_first_row_and_transfers_when_place_matches(self):
@@ -100,7 +104,7 @@ class OverlapRouteReplay(unittest.TestCase):
                     self.node,
                     self.node,
                     self.free,
-                ] + [self.free] * 7
+                ] + [self.free] * 7 + [self.image("world.png")]
                 travel = MapEscape(self.nav, Mock())
                 travel.finder.find = Mock(return_value=[])
                 travel.wait_arrival = Mock()
@@ -126,6 +130,52 @@ class OverlapRouteReplay(unittest.TestCase):
             field.run("月麻", pick=True)
         self.assertIs(fail.exception.__cause__, problem)
         field.db.begin.assert_not_called()
+
+
+class AnonymousNodePreview(unittest.TestCase):
+    def test_only_a_stable_icon_and_two_matching_active_detail_reads_can_transfer(self):
+        first = OverlapRow((1658, 755), (0, 0, 76, 60), None, "waypoint_preview")
+        moved = OverlapRow((1682, 755), first.icon_box, None, "waypoint_preview")
+        valid = ("帝那图姆·简易节点", (2232, 1335))
+        for rows, second, excluded, expected in (
+            ([[first], [first]], valid, set(), [call(*first.xy), call(*valid[1])]),
+            ([[first], [moved]], valid, set(), []),
+            ([[first, moved], [first, moved]], valid, set(), []),
+            (
+                [[first], [first]],
+                ("唤雷遗迹·简易节点", valid[1]),
+                set(),
+                [call(*first.xy)],
+            ),
+            ([[first], [first]], (valid[0], None), set(), [call(*first.xy)]),
+            ([[first], [first]], valid, {"帝那图姆简易节点"}, [call(*first.xy)]),
+        ):
+            with self.subTest(rows=rows, second=second, excluded=excluded):
+                nav = Mock()
+                travel = MapEscape(nav, Mock())
+                travel.wait_arrival = Mock()
+                travel.selection_frame = Mock(
+                    side_effect=[
+                        ("next_menu", "map_overlap"),
+                        ("panel", "waypoint_details"),
+                    ]
+                )
+                nav.scene.return_value = "waypoint_details"
+                with (
+                    patch("merchant.waypoint.overlap_rows", side_effect=rows),
+                    patch(
+                        "merchant.waypoint.waypoint_details",
+                        side_effect=[valid, second],
+                    ),
+                ):
+                    chosen, _ = travel.inspect(
+                        "first_menu", excluded, scene="map_overlap"
+                    )
+                self.assertEqual(nav.click.call_args_list, expected)
+                self.assertEqual(chosen, valid[0] if len(expected) == 2 else None)
+                self.assertEqual(
+                    travel.wait_arrival.call_count, int(len(expected) == 2)
+                )
 
 
 if __name__ == "__main__":

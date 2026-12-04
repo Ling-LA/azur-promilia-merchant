@@ -9,7 +9,7 @@ import zlib
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .navigation import SceneUnavailable
 from .vision import ASSETS, ROOT
@@ -17,6 +17,45 @@ from .vision import ASSETS, ROOT
 
 LABOR = "labor_management"
 RANCH = "ranch_management"
+
+
+@lru_cache(maxsize=1)
+def _hub_vacancy_labels():
+    with Image.open(ASSETS / "hub-dispatch-labels.png") as labels:
+        return dict(zip((LABOR, RANCH), np.vsplit(np.asarray(labels.convert("L")), 2)))
+
+
+def hub_vacancies(frame, ocr):
+    """Read each named vacancy from its own row in the hub's left notice list."""
+    left, top = 38, 116
+    area = np.asarray(frame.crop((left, top, 330, 730)).convert("L"))
+    counts = {}
+    for site, label in _hub_vacancy_labels().items():
+        scores = cv2.matchTemplate(area, label, cv2.TM_CCOEFF_NORMED)
+        _, best, _, (x, y) = cv2.minMaxLoc(scores)
+        if best < 0.81:
+            continue
+        height, width = label.shape
+        scores[max(0, y - height):y + height] = 0
+        if scores.max() >= 0.81:
+            continue
+        x, y = left + x, top + y
+        # The label template includes its colon. Read only its own number,
+        # keeping the label in the OCR crop for Chinese-script context.
+        row = frame.crop((x - 8, y - 8, x + width + 56, y + height + 7))
+        readings = set()
+        for scale in (1, 2):
+            tile = row.resize((row.width * scale, row.height * scale), Image.Resampling.BICUBIC)
+            words = ocr.words(ImageOps.expand(tile, border=12, fill=(247, 242, 230)))
+            text = "".join(word[0] for word in sorted(words, key=lambda word: word[1])).replace(" ", "")
+            match = re.fullmatch(r"[\u3400-\u9fff]{1,4}[：:](0|[1-9][0-9]{0,2})", text)
+            if match:
+                readings.add(int(match[1]))
+        if len(readings) == 1:
+            counts[site] = readings.pop()
+    return counts
+
+
 CAPACITY_BOX = {
     LABOR: (2215, 364, 2304, 397),
     RANCH: (2335, 312, 2428, 348),

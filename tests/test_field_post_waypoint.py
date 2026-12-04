@@ -16,6 +16,7 @@ class FieldAfterWaypoint(unittest.TestCase):
         f.nav.wait.return_value = (object(), "world")
         f.prompt = Mock(return_value=False)
         f.combat = Mock()
+        f.combat.resolve.return_value = "warning"
         f.approach = Mock(return_value={"prompt": True})
         f.first_pick_evidence = Mock(
             return_value={"marker": [1280, 720, 3], "row": ["pickup", "材料"]}
@@ -130,7 +131,7 @@ class FieldAfterWaypoint(unittest.TestCase):
         ]
         f.marker = Mock(side_effect=[Marker(1279, 713, 700), Marker(1279, 715, 701)])
         f.run("月麻", pick=True)
-        self.assertEqual(f.combat.retreat.call_count, 2)
+        self.assertEqual(f.combat.resolve.call_count, 2)
         self.assertEqual(at_tracking, [True, True, False])
         self.travel.assert_called_once_with()
         self.choose.assert_called_once_with(f, "月麻", self.sprite, 700)
@@ -177,7 +178,11 @@ class FieldAfterWaypoint(unittest.TestCase):
             return {"prompt": True}
 
         f.approach.side_effect = arrive
-        f.combat.retreat.side_effect = lambda: events.append("已脱战")
+        def escape(_encounter):
+            events.append("已脱战")
+            return "warning"
+
+        f.combat.resolve.side_effect = escape
         with patch(
             "merchant.map_target.choose_alternative",
             side_effect=lambda *a, **k: events.append("换点") or True,

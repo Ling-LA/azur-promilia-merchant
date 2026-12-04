@@ -90,6 +90,28 @@ class HomeScheduleTests(unittest.TestCase):
             self.watch()
         self.assertEqual(self.wait.call_args.args[1], self.now + timedelta(seconds=105))
 
+    def test_background_input_probe_runs_after_pending_recovery_and_failure_ends_watch(self):
+        self.cfg["background_run"] = True
+        self.db.begin("field_gather", {})
+
+        def unavailable(nav):
+            self.assertIsNone(self.db.pending())
+            self.assertEqual(self.events, ["reconcile_field_gather"])
+            raise Stopped("看板未响应后台输入")
+
+        self.game.verify_world_controls.side_effect = unavailable
+        with self.assertRaisesRegex(Stopped, "未响应后台输入"):
+            merchant_tool.run_daily(self.game, Mock(), self.db, self.cfg, watch=True)
+        self.orders.assert_not_called()
+        self.wait.assert_not_called()
+
+    def test_later_unresponsive_hub_shortcut_does_not_loop_in_background(self):
+        self.cfg["background_run"] = True
+        self.orders.side_effect = OrderEntryUnavailable("两次点击后订单看板入口仍在家园中枢")
+        with self.assertRaisesRegex(Stopped, "未响应后台输入"):
+            merchant_tool.run_daily(self.game, Mock(), self.db, self.cfg, watch=True)
+        self.wait.assert_not_called()
+
     def test_disabled_orders_keep_home_and_reuse_reservations_until_new_game_day(self):
         self.cfg["daily_orders"] = False
         checked, sold_with = [], []

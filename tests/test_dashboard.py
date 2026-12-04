@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 import merchant_ui
+from PIL import Image
+from merchant.background_preview import PreviewSample
+from merchant.panel_background import Status
+from merchant.ui_preview import GamePreviewPage
 from merchant.ui_dashboard import OPTIONS, PAGES, PAGE_OPTIONS
 from merchant.ui_widgets import Switch
 
@@ -27,6 +32,12 @@ class DashboardTests(unittest.TestCase):
         self.worker.poll.return_value = None
         self.find = self.enterContext(patch.object(merchant_ui, "find_active_job"))
         self.alive = self.enterContext(patch.object(merchant_ui, "job_is_active"))
+        self.preview = self.enterContext(patch("merchant.ui_preview.BackgroundPreview"))
+        self.preview.return_value.poll.return_value = PreviewSample("closed", "等待游戏窗口。")
+        self.preview.return_value.binding = None
+        self.projection = self.enterContext(patch("merchant.ui_preview.DwmProjection")).return_value
+        self.projection.binding = (123, 456)
+        self.projection.show.return_value = PreviewSample("unavailable", "Windows 投影不可用。")
         try:
             self.host = tk.Tk()
         except tk.TclError as exc:
@@ -48,6 +59,134 @@ class DashboardTests(unittest.TestCase):
         # Embedded native windows deliver Configure events between interpreters.
         self.host.update()
         self.root.update()
+
+    def test_background_task_keeps_panel_and_leaves_manually_minimized_panel_alone(self):
+        self.panel.background_run.set(True)
+        self.panel.minimize.set(True)
+        with (
+            patch.object(self.panel.background_owner, "poll", return_value=Status("ready", "游戏已收起并静音")),
+            patch.object(self.root, "iconify") as minimize,
+            patch.object(self.root, "deiconify") as restore,
+            patch.object(self.root, "state", return_value="iconic"),
+        ):
+            self.panel.start("watch")
+            self.worker.poll.return_value = 0
+            self.panel.poll()
+        self.spawn.assert_called_once()
+        self.assertTrue((self.panel.folder / "panel-background").is_file())
+        self.assertEqual(self.panel.page, "background")
+        minimize.assert_not_called()
+        restore.assert_not_called()
+
+    def test_saved_background_preference_needs_a_live_owner_before_launching_tasks(self):
+        with patch("merchant.panel_background.Request") as launch:
+            self.panel.background_run.set(True)
+            self.panel.start("scan")
+            self.assertEqual(self.panel.page, "background")
+            self.assertFalse(self.panel.background_switch.get())
+            self.assertEqual(self.panel.background_action.get(), "开启后台")
+            self.assertIn("请先点击", self.panel.background_note.get())
+            self.spawn.assert_not_called()
+            launch.assert_not_called()
+
+    def test_external_job_and_panel_watch_keep_the_open_projection_and_user_navigation(self):
+        self.panel.background_run.set(True)
+        self.panel.nav_buttons["background"].invoke()
+        self.layout()
+        page, = self.panel.body.winfo_children()
+        self.assertIsInstance(page, GamePreviewPage)
+        original_canvas = page.canvas.winfo_id()
+
+        external = self.jobs / "external"
+        external.mkdir(parents=True)
+        (external / "args.json").write_text('["gather", "月麻"]', encoding="utf-8")
+        self.panel.responses.put((None, external))
+        self.panel.poll()
+        self.assertTrue(self.panel.busy)
+        self.assertIn("月麻", self.panel.task_name.get())
+        self.assertEqual(self.panel.body.winfo_children(), [page])
+        self.assertEqual(page.canvas.winfo_id(), original_canvas)
+        self.panel.responses.put((external, False))
+        self.panel.poll()
+        self.assertFalse(self.panel.busy)
+
+        with patch.object(self.panel.background_owner, "poll", return_value=Status("ready", "游戏已收起并静音")):
+            self.panel.start("watch")
+        self.spawn.assert_called_once()
+        self.assertEqual(self.panel.active_command, "watch")
+        self.assertEqual(self.panel.body.winfo_children(), [page])
+        self.assertEqual(page.canvas.winfo_id(), original_canvas)
+        self.panel.nav_buttons["market"].invoke()
+        self.panel.poll()
+        self.assertTrue(self.panel.busy)
+        self.assertEqual(self.panel.page, "market")
+        self.assertFalse(page.winfo_exists())
+
+    def test_background_switch_holds_after_navigation_and_task_completion_until_disable(self):
+        with (patch("merchant.panel_background._game", return_value=(44,55)),
+              patch("merchant.panel_background.user32.IsIconic", return_value=False),
+              patch("merchant.panel_background.Request") as launch):
+            req = launch.return_value
+            req.done.is_set.return_value = False
+            req.channel.read.return_value = None
+            self.panel.background_switch.set(True)
+            self.assertTrue(self.panel.read_settings()["background_run"])
+            self.panel.start("scan")
+            self.spawn.assert_not_called()
+            req.channel.read.return_value = Status("ready", "游戏已收起并静音。")
+            self.panel.refresh_background()
+            self.panel.select_page("overview")
+            self.panel.start("scan")
+            self.spawn.assert_called_once()
+            self.assertTrue((self.panel.folder/"panel-background").exists())
+            self.worker.poll.return_value = 0
+            self.panel.poll()
+            self.panel.refresh_background()
+            self.assertEqual(self.panel.background_action.get(),"关闭后台")
+            req.channel.cancel.assert_not_called()
+            self.panel.background_switch.set(False)
+            req.channel.cancel.assert_called_once()
+            self.assertFalse(self.panel.read_settings()["background_run"])
+
+    def test_enable_during_foreground_scan_releases_then_restarts_in_background(self):
+        self.panel.start("scan")
+        foreground_job = self.panel.folder
+        with (patch("merchant.panel_background._game", return_value=(44, 55)),
+              patch("merchant.panel_background.user32.IsIconic", return_value=False),
+              patch("merchant.panel_background.Request") as launch):
+            self.panel.background_switch.set(True)
+            self.assertTrue((foreground_job / "stop").is_file())
+            self.assertEqual(self.panel.resume_in_background, "scan")
+            launch.assert_not_called()
+            (foreground_job / "log.txt").write_text("[20:00:00] 任务停止 · F8 已停止运行\n", encoding="utf-8")
+            self.worker.poll.return_value = 1
+            self.panel.tick()
+            self.root.after_cancel(self.panel.timer)
+            self.assertEqual(self.spawn.call_count, 1)
+            req = launch.return_value
+            req.done.is_set.return_value = False
+            req.channel.read.return_value = Status("ready", "游戏已收起")
+            self.panel.tick()
+            self.assertEqual(self.spawn.call_count, 2)
+            self.assertNotEqual(foreground_job, self.panel.folder)
+            self.assertTrue((self.panel.folder / "panel-background").is_file())
+            self.assertIsNone(self.panel.resume_in_background)
+
+    def test_enable_during_foreground_sale_releases_input_without_repeating_sale(self):
+        self.panel.start("sell")
+        self.panel.background_switch.set(True)
+        self.assertTrue((self.panel.folder / "stop").is_file())
+        self.assertIsNone(self.panel.resume_in_background)
+        self.spawn.assert_called_once()
+
+    def test_enable_never_stops_or_restarts_a_foreign_worker(self):
+        self.panel.start("watch")
+        self.panel.proc = None  # A running worker discovered from another panel.
+        self.panel.background_switch.set(True)
+        self.assertFalse((self.panel.folder / "stop").exists())
+        self.assertFalse(self.panel.background_switch.get())
+        self.assertIn("其他工作进程", self.panel.background_note.get())
+        self.assertIsNone(self.panel.resume_in_background)
 
     def test_independent_dispatch_switches_persist_and_rebuild_legacy_master(self):
         s = self.panel.switches
@@ -237,7 +376,105 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn('"quotes"', text)
         self.assertIn('"quotes"', path.read_text(encoding="utf-8"))
 
-    def test_all_five_pages_fit_both_normal_and_minimum_layout(self):
+    def test_minimized_soak_card_uses_confirmed_duration_and_business_state(self):
+        folder = self.jobs / "soak"
+        folder.mkdir(parents=True)
+        (folder / "args.json").write_text('["minimized-soak"]', encoding="utf-8")
+        status = folder / "status.json"
+        sample = dict(phase="running", updated_at=datetime.now().astimezone().isoformat(),
+                      current_s=3661.75, game_minimized=True, game_muted=True,
+                      business_success=False)
+        status.write_text(json.dumps(sample), encoding="utf-8")
+        self.panel.bind_job(folder, ["minimized-soak"])
+        self.assertEqual(self.panel.task_name.get(), "最小化后台驻留验证")
+        self.assertEqual(self.panel.elapsed_title.get(), "连续驻留")
+        self.assertEqual(self.panel.check_title.get(), "最近采样")
+        self.assertEqual(self.panel.elapsed.get(), "01:01:01")
+        with (folder / "log.txt").open("w", encoding="utf-8") as log:
+            log.write("2026-12-04T13:57:05+08:00 wm_null {}\n")
+        self.panel.started -= 30000
+        self.panel.poll()
+        self.assertEqual(self.panel.elapsed.get(), "01:01:01")
+        self.assertEqual(self.panel.stage.get(), "监测最小化窗口")
+        for text in ("已最小化", "已静音", "接单及采集尚未验证成功"):
+            self.assertIn(text, self.panel.task_detail.get())
+        sample.update(current_s=0, game_minimized=False, game_muted=False)
+        status.write_text(json.dumps(sample), encoding="utf-8")
+        self.panel.poll()
+        self.assertEqual(self.panel.elapsed.get(), "00:00:00")
+        self.assertEqual(self.panel.stage.get(), "等待驻留条件")
+        self.assertIn("未最小化", self.panel.task_detail.get())
+        self.assertIn("未确认静音", self.panel.task_detail.get())
+        sample.update(phase="completed", current_s=28800)
+        status.write_text(json.dumps(sample), encoding="utf-8")
+        self.panel.external_done = True
+        self.panel.poll()
+        self.assertFalse(self.panel.busy)
+        self.assertEqual(self.panel.stage.get(), "驻留观测完成")
+        self.assertEqual(self.panel.elapsed.get(), "08:00:00")
+        self.assertIn("接单及采集尚未验证成功", self.panel.task_detail.get())
+        self.panel.start("watch")
+        self.assertEqual(self.panel.elapsed_title.get(), "运行时长")
+        self.assertEqual(self.panel.check_title.get(), "下次检查")
+
+    def test_minimized_soak_card_handles_missing_and_stale_samples(self):
+        folder = self.jobs / "soak"
+        folder.mkdir(parents=True)
+        self.panel.bind_job(folder, ["minimized-soak"])
+        self.assertEqual(self.panel.elapsed.get(), "—")
+        self.assertEqual(self.panel.stage.get(), "等待观测记录")
+        sample_time = datetime.now().astimezone() - timedelta(minutes=5)
+        status = folder / "status.json"
+        status.write_text(json.dumps(dict(phase="running", current_s=9,
+                                          updated_at=sample_time.isoformat())), encoding="utf-8")
+        self.panel.poll()
+        self.assertEqual(self.panel.stage.get(), "等待新采样")
+        self.assertEqual(self.panel.next_check.get(), sample_time.strftime("%H:%M:%S"))
+        self.assertEqual(self.panel.elapsed.get(), "00:00:09")
+        status.write_text("{", encoding="utf-8")
+        self.panel.poll()
+        self.assertEqual(self.panel.elapsed.get(), "—")
+        self.assertIn("尚无可读", self.panel.task_detail.get())
+
+    def test_background_page_replaces_lost_frame_and_releases_capture_on_navigation(self):
+        self.panel.select_page("background")
+        self.layout()
+        page = next(widget for widget in self.panel.body.winfo_children() if isinstance(widget, GamePreviewPage))
+        # The test host can be withdrawn. Trigger its normal visible-page callback.
+        page.on_map(Mock(widget=page))
+        feed = self.preview.return_value
+        self.assertIs(page.feed, feed)
+        self.assertFalse(self.panel.busy)
+        feed.poll.return_value = PreviewSample("live", "游戏窗口画面", Image.new("RGB", (320, 180), "green"))
+        page.after_cancel(page.timer)
+        page.refresh()
+        self.assertTrue(page.canvas.itemcget(page.picture, "image"))
+        self.projection.show.return_value = PreviewSample("live", "Windows 实时投影")
+        page.after_cancel(page.timer)
+        page.refresh()
+        self.assertEqual(page.stamp.cget("text"), "实时投影")
+        self.assertIsNone(page.feed)
+        feed.close.assert_called()
+        for tucked, caption in ((True, "实时投影 · 游戏已收起"), (None, "实时投影 · 收起状态待确认"),
+                                (False, "实时投影")):
+            self.projection.show.return_value = PreviewSample("live", "Windows 实时投影", game_tucked=tucked)
+            page.after_cancel(page.timer)
+            page.refresh()
+            self.assertEqual(page.stamp.cget("text"), caption)
+        self.assertIn("关闭后台即可恢复", self.panel.background_note.get())
+        self.projection.show.return_value = PreviewSample("minimized", "游戏窗口已最小化。")
+        page.after_cancel(page.timer)
+        page.refresh()
+        self.assertFalse(page.canvas.itemcget(page.picture, "image"))
+        self.assertEqual(page.canvas.itemcget(page.action_item, "state"), "normal")
+        with patch("merchant.ui_preview.restore_game_behind") as restore:
+            page.action.invoke()
+            restore.assert_called_once_with(123, 456)
+        self.panel.select_page("overview")
+        self.projection.close.assert_called()
+        self.spawn.assert_not_called()
+
+    def test_all_pages_fit_both_normal_and_minimum_layout(self):
         for width, height in ((1170, 780), (900, 625)):
             self.surface.place_configure(width=width, height=height)
             for page, title in PAGES.items():
@@ -359,7 +596,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(self.panel.task_detail.get(), "")
         self.assertEqual(self.panel.activity.progress, "")
 
-    def test_append_preserves_history_view_and_follows_when_back_at_end(self):
+    def test_follow_checkbox_controls_each_append_even_after_scrolling_up(self):
         self.panel.once.invoke()
         log = self.panel.folder / "log.txt"
         log.write_text("".join(f"历史行 {i}\n" for i in range(110)), encoding="utf-8")
@@ -367,7 +604,7 @@ class DashboardTests(unittest.TestCase):
         self.layout()
         self.assertGreater(self.panel.log.yview()[1], 0.99)
 
-        self.panel.follow.set(False)
+        self.panel.follow_button.invoke()
         self.panel.log.yview_moveto(0.18)
         top = self.panel.log.index("@0,0")
         with log.open("a", encoding="utf-8") as output:
@@ -375,22 +612,44 @@ class DashboardTests(unittest.TestCase):
         self.panel.poll()
         self.layout()
         self.assertEqual(self.panel.log.index("@0,0"), top)
-        self.panel.follow.set(True)
-        self.panel.follow_latest()
+        self.panel.follow_button.invoke()
         self.assertGreater(self.panel.log.yview()[1], 0.99)
         self.panel.log.yview_moveto(0.30)
-        top = self.panel.log.index("@0,0")
         with log.open("a", encoding="utf-8") as output:
             output.write("手动上翻时追加\n")
         self.panel.poll()
         self.layout()
-        self.assertEqual(self.panel.log.index("@0,0"), top)
-        self.panel.follow_latest()
+        self.assertGreater(self.panel.log.yview()[1], 0.99)
         with log.open("a", encoding="utf-8") as output:
             output.write("继续跟随最后一行\n")
         self.panel.poll()
         self.layout()
         self.assertGreater(self.panel.log.yview()[1], 0.99)
+
+    def test_follow_survives_alert_filter_wrapping_and_log_expansion(self):
+        self.panel.once.invoke()
+        path = self.panel.folder / "log.txt"
+        path.write_text("".join(f"历史行 {i}\n" for i in range(160)), encoding="utf-8")
+        self.panel.poll()
+        self.layout()
+        self.panel.follow_button.invoke()
+        top = self.panel.log.index("@0,0")
+        with path.open("a", encoding="utf-8") as output:
+            output.write("暂停采集 " + "在日志中保留详细原因" * 60 + "\n")
+        self.panel.poll()
+        self.layout()
+        self.assertEqual(self.panel.log.index("@0,0"), top)
+        self.panel.follow_button.invoke()
+        self.panel.alerts_only.set(True)
+        self.panel.apply_log_filter()
+        self.panel.expand_log.invoke()
+        self.layout()
+        with path.open("a", encoding="utf-8") as output:
+            output.write("历史行已隐藏\n暂停采集 最后一条提醒\n")
+        self.panel.poll()
+        self.layout()
+        self.assertGreater(self.panel.log.yview()[1], 0.99)
+        self.assertTrue(self.panel.log.tag_nextrange("attention", "1.0"))
 
     def test_alert_filter_and_expanded_log_keep_tracking_the_task(self):
         self.panel.once.invoke()

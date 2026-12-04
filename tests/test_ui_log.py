@@ -14,6 +14,36 @@ def replay(presenter, *lines):
 
 
 class LogPresenterTests(unittest.TestCase):
+    def test_window_probe_coalesces_normal_samples_but_keeps_timeouts_and_recovery(self):
+        p = LogPresenter(command="minimized-soak")
+        ok = 'wm_null {"responsive": true}'
+        timeout = 'wm_null {"responsive": false}'
+        rows = replay(
+            p,
+            "2026-12-04T12:48:55.551+08:00 " + ok,
+            "2026-12-04T12:49:55.470+08:00 " + ok,
+            "2026-12-04T12:53:55.909+08:00 " + timeout,
+        )
+        rows.extend(replay(p, timeout, ok, ok))
+        self.assertEqual([row.tag for row in rows], ["info", "warning", "warning", "info"])
+        self.assertTrue(all(row.state == "监测" and row.action == "窗口响应检查" for row in rows))
+        self.assertEqual((rows[0].time, rows[0].observed), ("12:48:55", False))
+        self.assertIn("超时", rows[1].detail)
+        self.assertIn("恢复响应", rows[-1].detail)
+        self.assertIn("游戏回执", p.activity.display_detail)
+
+    def test_window_probe_preserves_business_step_and_other_diagnostic_records(self):
+        p = LogPresenter(command="watch")
+        replay(p, '@step {"action":"读取订单","detail":"等待看板画面","state":"等待"}')
+        (row,) = replay(p, 'wm_null {"responsive": true}')
+        self.assertEqual(row.state, "监测")
+        self.assertEqual((p.activity.phase, p.state), ("读取订单", "等待"))
+        self.assertEqual(p.activity.display_detail, "等待看板画面")
+        (sample,) = replay(p, 'sampling_gap {"awake_s": 3.2}')
+        self.assertIn("sampling_gap", sample.detail)
+        (unexpected,) = replay(p, 'wm_null {"responsive": true, "error": "new diagnostic"}')
+        self.assertIn("new diagnostic", unexpected.detail)
+
     def test_new_steps_use_worker_time_and_show_state_action_and_detail(self):
         presenter = LogPresenter()
         for state, tag in (
@@ -97,6 +127,12 @@ class LogPresenterTests(unittest.TestCase):
         self.assertEqual(row.tag, "warning")
         self.assertIn("31", row.detail)
         self.assertNotIn("before_json", row.detail)
+        (row,) = replay(p, json.dumps({
+            "id": 6, "kind": "sell",
+            "payload": json.dumps(dict(name="月麻", total=20, week=100, balance=88)),
+        }))
+        for field in ("月麻", "应收 20", "本周收入 100 → 120", "余额 88 → 108"):
+            self.assertIn(field, row.detail)
 
     def test_field_telemetry_coalesces_across_polls_but_new_target_and_loot_survive(
         self,
@@ -152,11 +188,25 @@ class LogPresenterTests(unittest.TestCase):
         home = {
             "building": "已收取",
             "ranch": "无可收取产出",
-            "奇波派遣": {"劳作管理": {"occupied": 8, "capacity": 10, "assigned": 2}},
+            "奇波派遣": {
+                "劳作管理": {"occupied": 8, "capacity": 10, "assigned": 2},
+                "牧场管理": {"assigned": 0, "skipped": "中枢未显示可核实的未放养数量"},
+            },
         }
         rows = replay(p, *json.dumps(home, indent=2, ensure_ascii=False).splitlines())
-        self.assertEqual([r.state for r in rows], ["成功", "跳过", "成功"])
-        self.assertIn("8/10", rows[-1].detail)
+        self.assertEqual([r.state for r in rows], ["成功", "跳过", "成功", "跳过"])
+        self.assertIn("8/10", rows[-2].detail)
+        self.assertIn("未放养", rows[-1].detail)
+
+    def test_resumed_gather_distinguishes_total_points_from_last_batch_stock(self):
+        p = LogPresenter(command="gather")
+        report = {"item": "月麻", "points": 6, "resumed_batch": {"collected": 2}}
+        (row,) = replay(p, json.dumps(report))
+        self.assertIn("累计已核实 6 个采集点", row.detail)
+        self.assertIn("这一批净增 2 件", row.detail)
+        del report["resumed_batch"]
+        (row,) = replay(p, json.dumps(report))
+        self.assertEqual(row.detail, "月麻 累计已核实 6 个采集点。")
 
     def test_interrupted_report_and_malformed_event_never_hide_a_stop_or_next_step(
         self,

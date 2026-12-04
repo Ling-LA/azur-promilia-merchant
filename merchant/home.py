@@ -4,6 +4,7 @@ import json
 import math
 import re
 import time
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -13,7 +14,7 @@ from . import task_events
 from .facility import Unavailable
 from .food_recipes import SHOP_ONLY_FOOD_RECIPES, configured_recipes, recipe_card_name, recipe_name
 from .navigation import HOME_RECEIPTS, SceneUnavailable, edges
-from .pantry_digits import pantry_digits
+from .pantry_digits import pantry_digits, read_pantry_effect
 from .strategy import dispatch_sites
 from .vision import miniature, difference
 from .window import PointerMissed, Stopped
@@ -123,16 +124,35 @@ class Home:
         return FarmSeeds(self.nav).fill()
 
     def dispatch(self, *, labor=True, ranch=True):
-        from .dispatch import Dispatch
+        from .dispatch import Dispatch, LABOR, RANCH, hub_vacancies
 
         dispatch = Dispatch(self.r)
         result = {}
-        if labor:
-            task_events.step("检查奇波派遣", "劳作管理")
-            result["劳作管理"] = dispatch.fill("labor_management")
-        if ranch:
-            task_events.step("检查奇波派遣", "牧场管理")
-            result["牧场管理"] = dispatch.fill("ranch_management")
+        confirmed = None
+        for enabled, site, name, label in (
+            (labor, LABOR, "劳作管理", "未派驻"),
+            (ranch, RANCH, "牧场管理", "未放养"),
+        ):
+            if not enabled:
+                continue
+            if confirmed is None:
+                first = hub_vacancies(self.nav.go("hub"), self.ocr)
+                confirmed = {}
+                if first:
+                    self.g.sleep(0.2)
+                    frame = self.g.frame()
+                    if self.nav.scene(frame) == "hub" and not self.nav.item_receipt(frame):
+                        second = hub_vacancies(frame, self.ocr)
+                        confirmed = {k: v for k, v in first.items() if second.get(k) == v}
+            count = confirmed.get(site)
+            if not count:
+                reason = f"{label}为 0" if count == 0 else f"中枢未显示可核实的{label}数量"
+                result[name] = {"assigned": 0, "skipped": reason}
+                self.r.log(f"{name}：{reason}，跳过补位。", flush=True)
+                continue
+            task_events.step("检查奇波派遣", f"{name} · {label} {count}")
+            result[name] = dispatch.fill(site)
+            confirmed = None
         return result
 
     def hub_amount(self, frame):
@@ -140,13 +160,20 @@ class Home:
         # digit shifts horizontally when the number of digits changes.
         box = (1750, 1190, 1998, 1229)
         rgb = np.asarray(frame.crop(box))
-        icon_mask = np.uint8((rgb[:, :, 0] > 150) & (rgb[:, :, 1] > 110))
-        stats = cv2.connectedComponentsWithStats(icon_mask)[2][1:]
-        ends = [
-            x + w
-            for x, y, w, h, _ in stats
-            if 30 < x < 115 and 21 <= w <= 31 and 21 <= h <= 29
-        ]
+        red, green, blue = rgb.astype(np.int16).transpose(2, 0, 1)
+        # At zero satiety the icon pulses between dark red and a smaller
+        # salmon shape. Its outline still precedes the full printed ratio.
+        for mask, min_width, min_height in (
+            ((red > 150) & (green > 110), 21, 21),
+            ((red > 120) & (red - green > 24) & (red - blue > 32), 20, 19),
+        ):
+            stats = cv2.connectedComponentsWithStats(mask.astype(np.uint8))[2][1:]
+            ends = [
+                x + w for x, y, w, h, _ in stats
+                if 30 < x < 115 and min_width <= w <= 31 and min_height <= h <= 29
+            ]
+            if ends:
+                break
         if len(ends) != 1:
             raise SceneUnavailable("家园中枢未识别饱腹图标")
         rgb = rgb[4:-3, ends[0] + 2 : -2]
@@ -181,7 +208,10 @@ class Home:
     def hub_food_level(self):
         frame = self.nav.go("hub")
         previous = None
-        for _ in range(4):
+        for attempt in range(4):
+            if attempt:
+                self.g.sleep(0.2)
+                frame, _ = self.nav.wait({"hub"})
             try:
                 current = self.hub_amount(frame)
             except SceneUnavailable:
@@ -189,9 +219,8 @@ class Home:
             if current is not None and current == previous:
                 return current
             previous = current
-            self.g.sleep(0.2)
-            frame, _ = self.nav.wait({"hub"})
-        raise SceneUnavailable("家园中枢饱腹值连续读数未稳定")
+        task_events.step("复核餐桌饱腹值", "中枢读数未稳定，打开奇波餐桌核对")
+        return self.settled_table_amount(self.nav.go("dining"))
 
     def table_amount(self, frame):
         rgb = np.asarray(frame.crop((1100, 342, 1460, 378)), dtype=int)
@@ -283,10 +312,23 @@ class Home:
                 ):
                     raise SceneUnavailable(f"餐桌背包第{i + 1}堆的数字识别有分歧")
                 effect, count = effect or other_effect, count or other_count
+            if not effect:
+                effect = read_pantry_effect(self.ocr, frame, i)
             if not effect or not count:
                 raise SceneUnavailable(f"餐桌背包第{i + 1}堆的饱腹值或数量未读清")
             stacks.append((effect, count))
         return stacks, last < len(occupied)
+
+    def read_pantry(self, frame):
+        # Cards slide into the previous slot when a whole stack is consumed.
+        for attempt in range(3):
+            try:
+                return self.pantry(frame)
+            except SceneUnavailable:
+                if attempt == 2:
+                    raise
+                self.g.sleep(0.25)
+                frame, _ = self.nav.wait({"dining"})
 
     @staticmethod
     def food_plan(stacks, deficit):
@@ -319,14 +361,37 @@ class Home:
                 total -= value
         return plan
 
-    def fill(self, target):
+    @staticmethod
+    def whole_food_choice(stacks, deficit):
+        # Only the visible (at most eight) cards can authorize an inventory click.
+        best_score = best_choice = None
+        for count in range(1, len(stacks) + 1):
+            for indices in combinations(range(len(stacks)), count):
+                nutrition = sum(stacks[i][0] * stacks[i][1] for i in indices)
+                excess = nutrition - deficit
+                last = max(indices, key=lambda i: stacks[i][0])
+                if excess >= stacks[last][0]:
+                    continue  # At least one entire serving would be wasted.
+                servings = sum(stacks[i][1] for i in indices)
+                score = (excess < 0, abs(excess), servings)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    # Save a high-value serving for the last click if only its
+                    # indivisible portion justifies crossing the threshold.
+                    choices = [i for i in indices if i != last] if excess > 0 else indices
+                    best_choice = max(choices, key=lambda i: stacks[i][0] * stacks[i][1]) if choices else last
+        return best_choice
+
+    def fill(self, target, *, expected_capacity=None):
         task_events.step("补充餐桌", f"目标饱腹值 {target}")
         frame = self.nav.go("dining")
         value, capacity = self.settled_table_amount(frame)
+        if expected_capacity is not None and capacity != expected_capacity:
+            raise SceneUnavailable("餐桌容量与本次补餐记录不一致，请重新检查中枢")
         target = min(target, capacity)
         while value < target:
             frame, _ = self.nav.wait({"dining"})
-            stacks, complete = self.pantry(frame)
+            stacks, complete = self.read_pantry(frame)
             if not stacks:
                 break
             deficit = target - value
@@ -336,24 +401,21 @@ class Home:
                 point = (2177, 1280)
                 clicks = 1
             else:
-                plan = self.food_plan(stacks, deficit)
-                choices = [
-                    i
-                    for i, (_, n) in enumerate(stacks)
-                    if plan[i] and (self.single_food_click or n == plan[i])
-                ]
-                if not choices:
-                    raise TableUnavailable(
-                        "现有食物整堆超出目标，尚无单份添加的实机回执", value, capacity
-                    )
-                index = max(choices, key=lambda i: stacks[i][0] * plan[i])
+                if self.single_food_click:
+                    plan = self.food_plan(stacks, deficit)
+                    index = max(range(len(stacks)), key=lambda i: stacks[i][0] * plan[i])
+                    clicks = min(plan[index], 16)
+                else:
+                    index = self.whole_food_choice(stacks, deficit)
+                    if index is None:
+                        raise TableUnavailable(
+                            "现有食物整堆超出目标，尚无单份添加的实机回执", value, capacity
+                        )
+                    clicks = 1
                 point = (536 + 190 * index, 1270)
-                # A verified single-serving card can be used repeatedly while
-                # this stack is still in the same slot. Re-read between bursts.
-                clicks = min(plan[index], 16) if self.single_food_click else 1
             # Re-read quantities immediately before sending an inventory input.
             check, _ = self.nav.wait({"dining"})
-            if self.pantry(check) != (stacks, complete):
+            if self.read_pantry(check) != (stacks, complete):
                 raise SceneUnavailable("餐桌背包数量发生变化")
             for _ in range(clicks):
                 self.r.check_day()
@@ -362,7 +424,7 @@ class Home:
             frame, _ = self.nav.wait({"dining"})
             after, cap = self.settled_table_amount(frame, (value, capacity))
             frame, _ = self.nav.wait({"dining"})
-            remaining, _ = self.pantry(frame)
+            remaining, _ = self.read_pantry(frame)
             if stacks == remaining:
                 raise TableUnavailable("餐桌背包未扣除食物，暂缓再次添加", after, cap)
             if index is not None and stacks[index][1] > 1:
@@ -521,30 +583,55 @@ class Home:
             for s in (1.7, 1.8, 1.85)
         )
 
-    def claim_food(self, frame, selected, before, slot):
-        first = self.ready_food_slot(frame, slot)
-        self.g.sleep(0.35)
-        current, _ = self.nav.wait({"kitchen"})
-        second = self.ready_food_slot(current, slot)
-        name, stock, _ = self.fac.product(current)
-        if (
-            not first
-            or not second
-            or first[0] != second[0]
-            or difference(first[1], second[1]) > 9
-            or (name, stock) != (selected, before)
-        ):
-            raise Unavailable("烹饪锅的完成格或库存仍在更新，稍后复核")
+    def claim_food(self, frame, selected, before, slot, *, expected_amount=None):
+        if expected_amount is None:
+            expected_amount = self.r.db.unclaimed_food_batch(self.r.run_day, selected, before)
+        current = frame
+        original = None
+        previous_ready = None
+        for attempt in range(12):
+            self.r.check_day()
+            if attempt:
+                self.g.sleep(0.35)
+                current, _ = self.nav.wait({"kitchen"})
+            row = self.ready_food_slot(current, slot)
+            name, stock, _ = self.fac.product(current)
+            if name and name != selected:
+                raise Unavailable(f"领取前配方由 {selected} 变为 {name}，未点击")
+            if row is not None:
+                if original is not None and (
+                    row[0] != original[0] or difference(row[1], original[1]) > 9
+                ):
+                    raise Unavailable(f"烹饪锅第 {slot + 1} 格的份数或货品已变化，未点击")
+                if original is None:
+                    original = row
+            ready = (row is not None and (expected_amount is None or row[0] == expected_amount)
+                     and (name, stock) == (selected, before))
+            if ready and previous_ready is not None and difference(row[1], previous_ready[1]) <= 9:
+                break
+            previous_ready = row if ready else None
+        else:
+            detail = f"烹饪锅第 {slot + 1} 格未连续核实 {selected} 的完成份数、图标和库存 {before}"
+            if isinstance(current, Image.Image):
+                path = self.r.db.base / "last_kitchen_ready.png"
+                try:
+                    current.save(path)
+                    detail += f"，截图 {path.name}"
+                except OSError:
+                    pass
+            raise Unavailable(detail)
         payload = dict(
             selected=selected,
             before=before,
             slot=slot,
-            amount=second[0],
-            icon=second[1].tobytes().hex(),
+            amount=row[0],
+            icon=row[1].tobytes().hex(),
             ready_count=sum(
                 self.fac.match(current, "ready", i * 131, 24) for i in range(4)
             ),
         )
+        if expected_amount is not None:
+            payload["stock_target"] = before + expected_amount
         self.r.tick()
         number = self.r.db.begin("food_claim", payload)
         result = self.recover_food_claim(number, payload, fresh=True)
@@ -563,9 +650,10 @@ class Home:
         ready_count = sum(self.fac.match(frame, "ready", i * 131, 24) for i in range(4))
         fewer = ready_count < payload.get("ready_count", 0)
         replaced = ready and icon is not None and difference(icon, ready[1]) > 9
-        if (empty and (stock > before or icon is not None)) or (
+        claimed = (empty and (stock > before or icon is not None)) or (
             fewer and (stock > before or replaced)
-        ):
+        )
+        if claimed and stock == payload.get("stock_target", stock):
             return "claimed", stock
         if not ready or stock != before or amount != ready[0]:
             return None, stock
@@ -648,7 +736,7 @@ class Home:
                     if detail in ("领取尝试 1", "领取尝试 2")
                     else (0 if fresh else 1)
                 )
-                if tries < 2:
+                if tries < (1 if fresh else 2):
                     with self.r.db.db:
                         updated = self.r.db.db.execute(
                             "UPDATE actions SET detail=? WHERE id=? AND status='pending' AND detail=?",
@@ -891,7 +979,7 @@ class Home:
             f, _ = self.nav.wait({"kitchen"})
             ready = self.fac.ready(f)
             if ready is not None:
-                _, after = self.claim_food(f, selected, before, ready)
+                _, after = self.claim_food(f, selected, before, ready, expected_amount=amount)
                 return after - starting
             self.g.sleep(0.7)
         raise Unavailable(f"{selected} 已入队 {amount} 份，本轮等待结束时仍在制作")
@@ -899,7 +987,14 @@ class Home:
     def maintain(self, cfg, *, cook_if_needed=True):
         task_events.step("读取餐桌饱腹值", "识别家园中枢的饱腹值与容量")
         value, cap = self.hub_food_level()
-        target = min(cap, int(cfg.get("food_target_satiety", 4000)))
+        self.r.check_day()
+        day = self.r.run_day
+        configured_target = int(cfg.get("food_target_satiety", 4000))
+        target = min(cap, configured_target)
+        saved_goal = self.r.db.food_refill_goal(day)
+        resume = saved_goal == (configured_target, cap)
+        if saved_goal is not None and (not resume or value >= target):
+            self.r.db.clear_food_refill(day)
         result = {
             "已制作": 0,
             "饱腹值": value,
@@ -907,15 +1002,20 @@ class Home:
             "目标": target,
             "retry": False,
         }
-        if value >= 1000 or value >= target:
+        if value >= target or (value >= 1000 and not resume):
             result["烹饪状态"] = "无需补餐"
             return result
+        if not resume:
+            self.r.db.start_food_refill(day, configured_target, cap, value)
+        elif value >= 1000:
+            task_events.step("继续补餐", f"当前饱腹值 {value}，上次触发的目标为 {target}")
         try:
             while True:
-                value, cap = self.fill(target)
+                value, cap = self.fill(target, expected_capacity=cap)
                 target = min(cap, target)
                 result.update({"饱腹值": value, "容量": cap, "目标": target})
                 if value >= target:
+                    self.r.db.clear_food_refill(day)
                     result["烹饪状态"] = "已补足目标"
                     break
                 if not cook_if_needed:

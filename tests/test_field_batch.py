@@ -110,7 +110,7 @@ class FieldBatch(unittest.TestCase):
         self.field.db.begin.side_effect = [9, 10]
         result = self.field.run("月麻", pick=True, points=3)
         self.assertEqual((result["points"], result["collected"]), (3, 3))
-        self.field.combat.retreat.assert_called_once()
+        self.field.combat.resolve.assert_called_once()
         self.assertEqual(self.field.g.hold.call_args_list, [call("F", 0.10)] * 3)
         self.assertEqual(self.field.tracking.call_args_list, [call("月麻")] * 2)
         self.assertEqual(self.field.db.finish.call_count, 2)

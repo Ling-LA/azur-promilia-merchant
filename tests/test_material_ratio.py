@@ -50,3 +50,12 @@ class MaterialCountReplay(unittest.TestCase):
         for candidates in (["56/?"] * 5, ["56/3"] * 3 + ["56/5"] * 2):
             self.facility.ratio_text.side_effect = candidates
             self.assertIsNone(self.facility.material_ratio(None, (1732, 482), "56/5"))
+
+    def test_softwood_compact_stock_requires_entire_ratio_including_the_cost(self):
+        frame = Image.new("RGB", (2560, 1440), "white")
+        with Image.open(ROOT / "tests/fixtures/workshop-softwood-material.png") as crop:
+            frame.paste(crop, (1647, 510))
+        for width in (2560, 1920, 1600, 1366, 1280):
+            with self.subTest(width=width):
+                preview = frame.resize((width, round(width * 9 / 16))).resize(frame.size)
+                self.assertEqual(self.facility.material_ratio(preview, (1732, 482), "万/5"), (45000, 3))

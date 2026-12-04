@@ -36,7 +36,8 @@ while ($null -ne ($path = [Console]::ReadLine())) {
                 ,@($word.Text, $r.X, $r.Y, $r.Width, $r.Height)
             }
         })
-        [Console]::WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject @{words=$words}))
+        $reply = @{words=$words; angle=$result.TextAngle; width=$bitmap.PixelWidth; height=$bitmap.PixelHeight}
+        [Console]::WriteLine((ConvertTo-Json -Compress -Depth 4 -InputObject $reply))
     } catch {
         [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{error=$_.Exception.Message}))
     } finally {

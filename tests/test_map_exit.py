@@ -1,12 +1,107 @@
 import unittest
 from unittest.mock import Mock, call, patch
 
+import numpy as np
 from PIL import Image
 
+from merchant.map_place import empty_terrain_point
 from merchant.navigation import Navigation, SceneUnavailable
 from merchant.ocr import OCR
 from merchant.vision import ROOT, Reader
 from merchant.window import normalize_frame
+
+
+class MapExitLoading(unittest.TestCase):
+    def test_waypoint_return_finds_flat_ground_between_sample_grid_positions(self):
+        texture = np.empty((1440, 2560), dtype=np.uint8)
+        texture[:, ::2] = 20
+        texture[:, 1::2] = 225
+        first = Image.fromarray(texture).convert("RGB")
+        first.paste((90, 120, 75), (618, 810, 690, 890))
+        second = first.copy()
+        second.paste("white", (618, 810, 634, 890))
+        x, y = empty_terrain_point(first, second)
+        self.assertTrue(634 + 26 <= x < 690 - 26)
+        self.assertTrue(810 + 26 <= y < 890 - 26)
+        self.assertIsNone(empty_terrain_point(first, Image.new("RGB", first.size)))
+
+    def test_background_waypoint_details_closes_using_terrain_in_both_frames(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        first = Image.new("RGB", (2560, 1440), "teal")
+        second = first.copy()
+        second.paste("white", (748, 450, 770, 466))
+        nav.g.frame.side_effect = [first, second]
+        nav.scene.return_value = "waypoint_details"
+        Navigation.close_map_details(nav, "waypoint_details")
+        point = empty_terrain_point(first, second)
+        self.assertNotEqual(point, (756, 455))
+        nav.click.assert_called_once_with(*point)
+        nav.press.assert_not_called()
+        nav.wait.assert_called_once_with({"map", "map_overlap", "world"})
+
+    def test_buildings_uses_the_curved_return_arrow_on_two_matching_frames(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        nav.scene.return_value = "buildings"
+        nav.item_receipt.return_value = False
+        with (patch("merchant.navigation.buildings_back_button", return_value=(2492, 60)) as arrow,
+              patch("merchant.navigation.top_right_close_button") as close):
+            Navigation.close_home_panel(nav, "buildings")
+        self.assertEqual(arrow.call_count, 2)
+        close.assert_not_called()
+        nav.click.assert_called_once_with(2492, 60)
+
+    def test_background_world_opens_menu_by_its_visible_spiral(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        nav.scene.side_effect = ["world", "world", "menu"]
+        with patch("merchant.navigation.world_menu_button", return_value=(67, 63)):
+            Navigation.go(nav, "menu")
+        nav.click.assert_called_once_with(67, 63)
+        nav.press.assert_not_called()
+
+    def test_background_overlap_closes_on_verified_x_and_accepts_world(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        nav.scene.side_effect = ["map_overlap"] * 4 + ["world"]
+        nav.leave_map_layer.side_effect = lambda scene: Navigation.leave_map_layer(nav, scene)
+        with patch("merchant.navigation.top_right_close_button", return_value=(2491, 60)):
+            result = Navigation.go(nav, "world")
+        self.assertIs(result, nav.g.frame.return_value)
+        nav.click.assert_called_once_with(2491, 60)
+        nav.press.assert_not_called()
+
+    def test_background_world_uses_two_confirmed_minimap_rims(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        nav.scene.side_effect = ["world", "world", "map"]
+        with (patch("merchant.navigation.world_minimap_button", side_effect=[(193, 161), (194, 162)]),
+              patch("merchant.navigation.map_layers_ready", return_value=True)):
+            Navigation.go(nav, "map")
+        nav.click.assert_called_once_with(194, 162)
+        nav.press.assert_not_called()
+
+    def test_background_world_does_not_click_if_an_overlay_replaces_the_minimap(self):
+        nav = Mock()
+        nav.g.uses_background_touch = True
+        nav.scene.side_effect = ["world", "menu"]
+        with patch("merchant.navigation.world_minimap_button", return_value=(193, 161)):
+            with self.assertRaisesRegex(SceneUnavailable, "小地图"):
+                Navigation.go(nav, "map")
+        nav.click.assert_not_called()
+
+    def test_long_transition_while_exiting_never_repeats_an_input(self):
+        nav = Mock()
+        for after_click in (False, True):
+            with self.subTest(after_click=after_click):
+                nav.reset_mock()
+                nav.scene.side_effect = (["map"] * 3 if after_click else []) + ["unknown"] * 20 + ["world"]
+                with patch("merchant.navigation.map_close_button", return_value=(2491, 60)):
+                    _, scene = Navigation.leave_map_layer(nav, "map")
+                self.assertEqual(scene, "world")
+                nav.press.assert_called_once_with("ESC")
+                self.assertEqual(nav.click.call_count, int(after_click))
 
 
 class MapExitReplay(unittest.TestCase):

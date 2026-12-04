@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -65,6 +65,26 @@ class MapOverlapReplay(unittest.TestCase):
             [("帝耶图姆·简易节点",)],
         ]
         self.assertIsNone(compressed_waypoint(nav, grid))
+
+    def test_truncated_node_text_can_only_preview_an_independently_recognized_icon(
+        self,
+    ):
+        # Re-render the two real menu rows from the 01:07 rejection at 960px,
+        # where the OCR samples disagree on both the place and its suffix.
+        small = Image.new("RGB", (960, 540), (71, 78, 83))
+        with Image.open(ROOT / "tests/fixtures/overlap-node-compressed.png") as rows:
+            small.paste(rows, (536, 255))
+        screen = normalize_frame(small)
+        result = overlap_rows(screen, self.nav, item="月麻")
+        self.assertEqual(
+            [(r.kind, r.label) for r in result],
+            [("waypoint_preview", None), ("resource", "月麻")],
+        )
+        # The blue flax portrait in the lower row must not authorize a node
+        # preview even when label OCR is unavailable for both rows.
+        with patch("merchant.map_overlap.read_label", return_value=None):
+            result = overlap_rows(screen, self.nav, item="月麻")
+        self.assertEqual([r.kind for r in result], ["waypoint_preview", "unknown"])
 
     def test_two_same_resource_rows_and_no_ocr_geometry(self):
         screen = self.frame("near-target-selected.png")

@@ -166,7 +166,7 @@ def prepare(updated=False):
                     ).returncode
 
                 python = Path(sys.executable).with_name("python.exe")
-                report("正在检查 Python、图像识别和后台运行组件…")
+                report("正在检查 Python、图像识别和游戏启动组件…")
                 if run(python, __file__, "--check"):
                     managed = RUNTIME / "venv" / "Scripts" / "python.exe"
                     if python != managed:

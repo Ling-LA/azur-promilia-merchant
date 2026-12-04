@@ -56,7 +56,14 @@ class DashboardSettings(unittest.TestCase):
                     ("production_wait_seconds", 15),
                     ("food_target_satiety", 4000),
                     ("daily_sell", True),
+                    ("sell_crafts", True),
+                    ("sell_raw_materials", False),
+                    ("sell_minerals", False),
+                    ("sell_golden_crops", True),
+                    ("sell_dishes", True),
                     ("food_auto_select", True),
+                    ("gather_avoid_obstacles", True),
+                    ("gather_auto_battle", True),
                 ):
                     self.assertEqual((ui[key], cli[key]), (expected, expected))
                 if raw is None:
@@ -79,6 +86,74 @@ class DashboardSettings(unittest.TestCase):
             (cfg["food_recipe"], cfg["food_target_satiety"], cfg["keep_stock"]),
             ("旧食谱", 4000, {"盐": 2}),
         )
+
+    def test_obstacle_switch_persists_when_disabled(self):
+        panel = self.panel()
+        panel.avoid_obstacles.set(False)
+        self.assertFalse(strategy.policy()["gather_avoid_obstacles"])
+        self.assertFalse(self.panel().avoid_obstacles.get())
+
+    def test_legacy_launch_flag_is_removed_and_entry_picker_preserves_official_fallback(self):
+        old_link = "C:/游戏/旧入口.lnk"
+        self.write({"game_entry": old_link, "direct_game_launch": False})
+        self.assertNotIn("direct_game_launch", merchant_ui.Panel.read_settings())
+        panel = object.__new__(merchant_ui.Panel)
+        panel.root, panel.status = Mock(), Mock()
+        client, replacement = self.base / "AzurPromilia.exe", self.base / "launcher.exe"
+        with patch("merchant.game_launch.choose_entry", side_effect=[client, replacement]):
+            self.assertEqual(panel.choose_game_entry(), client)
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["game_entry"], old_link)
+            self.assertEqual(saved["game_client"], str(client))
+            self.assertNotIn("direct_game_launch", saved)
+            self.assertEqual(panel.choose_game_entry(), replacement)
+            saved = strategy.policy()
+            self.assertEqual(saved["game_entry"], str(replacement))
+            self.assertNotIn("game_client", saved)
+
+    def test_start_button_resolves_a_newly_selected_shortcut_to_its_client(self):
+        panel = object.__new__(merchant_ui.Panel)
+        panel.root, panel.status, panel.launch_button = Mock(), Mock(), Mock()
+        link, client = self.base / "游戏.lnk", self.base / "AzurPromilia.exe"
+        link.touch()
+        client.touch()
+        self.write({"direct_game_launch": False})
+        with (patch("merchant.game_launch.game_open", return_value=False),
+              patch("merchant.game_launch._install_roots", return_value=[]),
+              patch("merchant.game_launch.official_entry", return_value=None),
+              patch("merchant.game_launch.choose_entry", return_value=link),
+              patch("merchant.game_launch._shortcut_target", return_value=client),
+              patch("merchant.game_login.launch_from_panel", return_value="已确认游戏客户端画面") as launch,
+              patch.object(merchant_ui, "Thread", side_effect=lambda target, daemon: SimpleNamespace(start=target))):
+            panel.launch_game()
+        entry, cfg, _ = launch.call_args.args
+        self.assertEqual(entry, client)
+        self.assertEqual(cfg["game_entry"], str(link))
+        self.assertNotIn("direct_game_launch", cfg)
+
+    def test_battle_switch_persists_independently_from_avoidance(self):
+        panel = self.panel()
+        panel.auto_battle.set(False)
+        self.assertFalse(strategy.policy()["gather_auto_battle"])
+        reopened = self.panel()
+        self.assertFalse(reopened.auto_battle.get())
+        self.assertTrue(reopened.avoid_obstacles.get())
+
+    def test_sale_category_switches_save_individually_and_can_all_be_disabled(self):
+        panel = self.panel()
+        panel.select_page("market")
+        panel.sale_categories["sell_crafts"].set(False)
+        panel.sale_categories["sell_raw_materials"].set(True)
+        loaded = self.panel()
+        self.assertFalse(loaded.sale_categories["sell_crafts"].get())
+        self.assertTrue(loaded.sale_categories["sell_raw_materials"].get())
+        self.assertFalse(loaded.sale_categories["sell_minerals"].get())
+        self.assertTrue(loaded.sale_categories["sell_golden_crops"].get())
+        self.assertTrue(loaded.sale_categories["sell_dishes"].get())
+        for flag in panel.sale_categories.values():
+            flag.set(False)
+        saved = strategy.policy()
+        self.assertFalse(any(saved[key] for key in panel.sale_categories))
 
     def test_invalid_nonempty_settings_are_reported_and_preserved(self):
         for raw in (

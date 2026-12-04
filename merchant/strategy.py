@@ -1,7 +1,11 @@
 from collections import Counter
 import json
 import math
+import unicodedata
 
+from .features import BACKGROUND_AVAILABLE
+from .food_recipes import recipe_name
+from .sale_categories import BASIC_SALE_CATEGORIES, SALE_CATEGORIES, allowed_sale_category, sale_category
 from .vision import ROOT
 
 
@@ -56,15 +60,19 @@ def policy(cfg=None):
     cfg.setdefault("food_batch", 8)
     cfg["food_target_satiety"] = food_target(cfg)
     cfg.setdefault("food_auto_select", "food_recipe" not in cfg)
+    if not BACKGROUND_AVAILABLE:
+        cfg["background_run"] = False
     if type(cfg.setdefault("background_run", False)) is not bool:
         raise ValueError("后台运行开关必须为布尔值")
+    cfg.pop("direct_game_launch", None)
     for key in (
         "daily_orders", "auto_refresh", "auto_craft", "auto_field_supply", "daily_sell",
         "daily_building", "daily_ranch", "daily_food", "daily_dispatch", "daily_seeds",
-        "daily_labor_dispatch", "daily_ranch_dispatch", "gather_flight",
-        "ui_minimize_on_start", "food_auto_select",
+        "daily_labor_dispatch", "daily_ranch_dispatch", "gather_flight", "gather_avoid_obstacles",
+        "gather_auto_battle", "ui_minimize_on_start", "food_auto_select",
+        *SALE_CATEGORIES,
     ):
-        if type(cfg.setdefault(key, True)) is not bool:
+        if type(cfg.setdefault(key, key not in BASIC_SALE_CATEGORIES)) is not bool:
             raise ValueError(f"策略开关必须为布尔值：{key}")
     cfg["daily_labor_dispatch"], cfg["daily_ranch_dispatch"] = dispatch_sites(cfg)
     if type(cfg["food_batch"]) is not int or not 1 <= cfg["food_batch"] <= 100:
@@ -319,13 +327,25 @@ def assess_sale(product, ledger, cfg, orders_pending, protected=()):
     p = product
     if not p["price"] or not p["qty"] or not p["name"]:
         return None, "报价不完整"
-    if p["name"] in protected:
+    stock_names = {unicodedata.normalize("NFKC", p["name"]).strip()}
+    if sale_category(p["name"]) in {"sell_dishes", "sell_raw_materials"}:
+        # A family-level reserve covers graded dishes, crops and ingredients.
+        stock_names.add(recipe_name(p["name"]))
+    if any(
+        name and unicodedata.normalize("NFKC", name).strip() in stock_names
+        for name in protected
+    ):
         return None, "订单用料预留"
     if orders_pending and p["name"] not in cfg["sell_while_orders_pending"]:
         return None, "订单未核清时保留"
     # Maximum mode selects a whole stack. Skip stacks with any protected stock.
-    if cfg["keep_stock"].get(p["name"], 0):
+    if any(
+        qty and unicodedata.normalize("NFKC", name).strip() in stock_names
+        for name, qty in cfg["keep_stock"].items()
+    ):
         return None, "设置了保留库存"
+    if not allowed_sale_category(p["name"], cfg):
+        return None, "不在所选出售分类"
     total = p["qty"] * p["price"]
     if total < cfg["minimum_stack_income"]:
         return None, "整组收入低于门槛"

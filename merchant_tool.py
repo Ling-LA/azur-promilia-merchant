@@ -2,6 +2,7 @@ import argparse
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -11,19 +12,21 @@ from PIL import Image
 
 from merchant.engine import GameDayChanged, ReceiptPending, Runner, identity
 from merchant.facility import NoUsableSource
-from merchant.field import Field
+from merchant.field import Field, FieldTargetUnavailable, NodeReadTimeout
 from merchant.home import Home
-from merchant.game_login import attach_game
+from merchant.game_login import LauncherRequired, attach_game, recover_with_launcher
 from merchant.navigation import Navigation, OrderEntryUnavailable, SceneUnavailable
 from merchant.ocr import OCR, OCRUnavailable
 from merchant.routes import teach
 from merchant.store import GAME_ZONE, HOME_RETRY, Ledger, next_game_reset
+from merchant.features import BACKGROUND_AVAILABLE, BACKGROUND_DISABLED
 from merchant.strategy import dispatch_sites, food_target, policy
 from merchant.task_events import step
 from merchant.vision import ROOT, Reader
 from merchant.window import (
     FocusLost,
     Game,
+    GameNotRunning,
     StopRequested,
     Stopped,
     keep_system_awake,
@@ -61,13 +64,76 @@ def wait_for_daily_check(game, when):
             except FocusLost:
                 pass
         if not announced:
-            print("驻留任务等待游戏回到前台，F8 可停止。", flush=True)
+            print("正在等待游戏回到前台，F8 可停止。", flush=True)
             announced = True
         time.sleep(0.2)
 
 
+def gather_with_focus_recovery(runner, field, item, count, stop_at, flight):
+    first_receipt = runner.db.last_action_id()
+    resumed = False
+    last_retry_count = -1
+    last_distance_retry = -1
+    route_retries = 0
+    while True:
+        try:
+            runner.reconcile()
+            done = (
+                runner.db.verified_gather_points_since(item, first_receipt)
+                if resumed else 0
+            )
+            if resumed:
+                step("恢复采集", f"{item} 已核实 {done}/{count} 点")
+            if done >= count:
+                field.gathering_routes.pop(item, None)
+                return {"item": item, "points": done}
+            result = field.gather_points(item, count - done, stop_at, flight)
+            if resumed:
+                return {
+                    "item": item, "points": done + result["points"],
+                    "points_before_resume": done, "resumed_batch": result,
+                }
+            return result
+        except FocusLost:
+            step("等待游戏窗口", f"{item} 采集已暂停，切回游戏后核对进度", state="等待中")
+            wait_for_daily_check(runner.g, datetime.now(GAME_ZONE))
+            resumed = True
+        except FieldTargetUnavailable as error:
+            distance_timeout = isinstance(error, NodeReadTimeout)
+            if (not distance_timeout and error.retry_at is None) or runner.db.pending():
+                raise
+            done = runner.db.verified_gather_points_since(item, first_receipt)
+            if done >= count:
+                field.gathering_routes.pop(item, None)
+                return {"item": item, "points": done}
+            if distance_timeout:
+                if done == last_distance_retry:
+                    raise NodeReadTimeout(
+                        f"{item} 重新核对图鉴后仍未读清目标距离，已核实 {done}/{count} 点"
+                    ) from error
+                last_distance_retry = done
+                step("核对图鉴追踪", f"{item} 距离读数超时，重新核对当前追踪和库存")
+                resumed = True
+                continue
+            now = time.monotonic()
+            if last_retry_count != done:
+                last_retry_count, route_retries = done, 0
+            # Six two-minute route cooldowns include the ten-minute enemy cooldown.
+            # Time spent waiting for focus must not consume a search attempt.
+            if route_retries >= 6 or error.retry_at <= now:
+                raise FieldTargetUnavailable(
+                    f"{item} 路线复查后仍未能继续，已核实 {done}/{count} 点。{error}"
+                ) from error
+            route_retries += 1
+            delay = error.retry_at - now
+            step("等待采集路线", f"{item} 已核实 {done}/{count} 点，{delay:.0f} 秒后继续换点", state="等待中")
+            wait_for_daily_check(runner.g, datetime.now(GAME_ZONE) + timedelta(seconds=delay))
+            resumed = True
+
+
 def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
     orders_enabled = cfg.get("daily_orders", True)
+    check_background_input = cfg.get("background_run", False)
     scanned_days = set()
     last_board_day = None
     previous_day = None
@@ -151,6 +217,11 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
         try:
             pending = db.pending()
             runner.reconcile()
+            if check_background_input:
+                phase = "background_input"
+                game.verify_world_controls(runner.nav)
+                check_background_input = False
+                phase = "reconcile"
             now = datetime.now(GAME_ZONE)
             if previous_day != run_day:
                 known_orders = [] if orders_enabled else None
@@ -211,7 +282,7 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
                 runner.check_day()
                 if state is None:
                     known_orders = runner.unsolved
-                    print("已核对交单，开始到期的家园维护。", flush=True)
+                    print("暂存当前订单进度，开始到期的家园维护。", flush=True)
                     continue
                 known_orders = state["orders"]
                 report_orders(state, cfg)
@@ -269,6 +340,8 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
                 resume_orders = True
                 order_due = datetime.now(GAME_ZONE) + HOME_RETRY
         except Stopped as err:
+            if phase == "background_input":
+                raise
             if phase != "reconcile" and db.pending():
                 # A fresh cycle starts with reconciliation. An ambiguous receipt
                 # raises ReceiptPending before any further normal actions.
@@ -284,6 +357,11 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
                 raise
             delay = HOME_RETRY
             if isinstance(err, OrderEntryUnavailable) and phase == "orders":
+                if cfg.get("background_run"):
+                    raise Stopped(
+                        "后台点击看板入口两次后仍在家园中枢，当前客户端未响应后台输入，已停止。"
+                        "可关闭后台运行后使用前台模式"
+                    ) from err
                 # No transaction was started. The same home shortcut was still
                 # visible after both clicks, independent of prior map failures.
                 delay = timedelta(seconds=10)
@@ -314,7 +392,10 @@ def run_daily(game, reader, db, cfg, watch, *, read_food_target=None):
         )
         if home_due and not resume_orders:
             next_time = min(next_time, *home_due.values())
-        print(f"下次检查 {next_time:%m-%d %H:%M:%S}，F8 停止。", flush=True)
+        if next_time > now:
+            print(f"下次检查 {next_time:%m-%d %H:%M:%S}，F8 停止。", flush=True)
+        else:
+            print("已有检查到期，立即继续。", flush=True)
         wait_for_daily_check(game, next_time)
 
 
@@ -358,7 +439,7 @@ def parser():
     ]:
         cmd = commands.add_parser(name, help=desc)
         if name == "sell":
-            cmd.add_argument("--only", help="仅出售指定商品")
+            cmd.add_argument("--only", help="仅出售指定商品，多个完整商品名用逗号分隔")
             cmd.add_argument("--limit", type=int, help="最多出售的组数")
         if name == "refresh":
             cmd.add_argument("--limit", type=int, help="本轮最多刷新的次数")
@@ -435,6 +516,11 @@ def menu():
 
 def main(argv, *, cfg=None):
     args = parser().parse_args(argv)
+    if not BACKGROUND_AVAILABLE and (
+        os.environ.get("MERCHANT_PANEL_PRESENTATION") == "1"
+        or (isinstance(cfg, dict) and cfg.get("background_run"))
+    ):
+        raise Stopped(BACKGROUND_DISABLED)
     cfg = policy(cfg)
     if args.command == "inspect":
         if args.image:
@@ -485,7 +571,13 @@ def main(argv, *, cfg=None):
             if args.command == "teach":
                 raise Stopped("手动录制路线需要前台输入，请先关闭后台运行")
             from merchant.background import BackgroundGame
-            game, launched = attach_game(BackgroundGame, cfg)
+            # Starting the official launcher may activate it or use foreground
+            # controls. A background job only attaches to the existing client.
+            try:
+                game = BackgroundGame()
+            except GameNotRunning as error:
+                raise SceneUnavailable("后台任务正在等待游戏。请先从面板启动游戏，再开启后台。") from error
+            launched = False
             session.enter_context(game.session())
         else:
             game, launched = attach_game(Game, cfg)
@@ -514,13 +606,32 @@ def main(argv, *, cfg=None):
             step("检查后台窗口" if cfg.get("background_run") else "切换游戏前台", "等待游戏窗口就绪")
             game.focus()
         except FocusLost:
-            if not launched and args.command not in {"watch", "dispatch"}:
+            if not launched and args.command not in {"watch", "dispatch", "gather"}:
                 raise
             if not launched:
                 wait_for_daily_check(game, datetime.now(GAME_ZONE))
-        game.prepare_task(reader, launched=launched)
-        if cfg.get("background_run"):
-            game.verify_world_controls(Navigation(game, reader))
+        try:
+            game.prepare_task(reader, launched=launched)
+        except LauncherRequired as required:
+            if cfg.get("background_run"):
+                raise SceneUnavailable("游戏要求官方启动器。请关闭后台并从面板启动游戏。") from required
+            def report(message):
+                step("官方启动器接手", message)
+
+            recover_with_launcher(game, reader, required, cfg, report, release=session.close)
+            game = type(game)()
+            try:
+                game.focus()
+            except FocusLost:
+                report("客户端正在切换窗口，继续等待新窗口就绪")
+            try:
+                game.prepare_task(reader, launched=True)
+            except LauncherRequired:
+                raise SceneUnavailable("官方启动器启动后客户端仍要求使用启动器，已停止重复启动") from None
+        if cfg.get("background_run") and args.command not in {"run", "watch"}:
+            if db.pending():
+                Runner(game, reader, db, cfg).reconcile()
+            game.verify_world_controls(Navigation(game, reader), gathering=args.command == "gather")
         if args.command == "watch":
             with keep_system_awake():
                 return run_daily(
@@ -539,7 +650,8 @@ def main(argv, *, cfg=None):
                     wait_for_daily_check(game, datetime.now(GAME_ZONE))
         runner = Runner(game, reader, db, cfg)
         step("检查未完成流水")
-        runner.reconcile()
+        if args.command != "gather":
+            runner.reconcile()
         home = Home(runner)
         if args.command == "fill-seeds":
             show(home.fill_seeds())
@@ -567,14 +679,19 @@ def main(argv, *, cfg=None):
             show(home.maintain(cfg))
             return
         if args.command in {"approach", "gather"}:
-            field = Field(runner.nav, db)
+            field = Field(
+                runner.nav, db, avoid_obstacles=cfg["gather_avoid_obstacles"],
+                auto_battle=cfg["gather_auto_battle"],
+            )
             count = getattr(args, "count", 1)
             if not 1 <= count <= 100:
                 raise ValueError("每种材料的采集点数应为 1 到 100")
             for item in [args.item, *getattr(args, "next", [])]:
                 stop_at = getattr(args, "stop_at", 3)
                 if args.command == "gather":
-                    show(field.gather_points(item, count, stop_at, not args.walk))
+                    show(gather_with_focus_recovery(
+                        runner, field, item, count, stop_at, not args.walk
+                    ))
                 else:
                     show(field.run(item, False, stop_at, not args.walk))
             return

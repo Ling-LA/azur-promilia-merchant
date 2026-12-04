@@ -248,6 +248,16 @@ class Game:
 
     def click(self, x, y):
         self.move(x, y)
+        self.tap_left()
+
+    def tap_left(self):
+        """Tap the primary button without moving the camera in mouse-look mode."""
+        left, top, width, height = self.rect()
+        point = wt.POINT()
+        if not user32.GetCursorPos(ct.byref(point)) or not (
+            left <= point.x < left + width and top <= point.y < top + height
+        ):
+            raise PointerMissed("鼠标已离开游戏客户区，已中止点击")
         self.check()
         send(Mouse(0, 0, 0, 2))
         try:
@@ -293,6 +303,7 @@ class Game:
             "TAB": 9,
         }
         scans = []
+        self.held_walk = tuple(k for k in keys if k in ("W", "A", "S", "D"))
         try:
             for k in keys:
                 vk = (
@@ -313,6 +324,7 @@ class Game:
                         return True
             return False
         finally:
+            self.held_walk = ()
             for scan in reversed(scans):
                 send(Key(0, scan, 10))
 

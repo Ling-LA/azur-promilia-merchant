@@ -8,11 +8,13 @@ import numpy as np
 from PIL import Image
 
 from merchant.engine import Runner, ReceiptPending
+from merchant.facility import Unavailable
 from merchant.home import Home
 from merchant.ocr import OCR
 from merchant.store import Ledger
 from merchant.strategy import policy
 from merchant.vision import Reader, ROOT
+from merchant.window import Stopped
 
 
 class FoodReceipts(unittest.TestCase):
@@ -61,11 +63,84 @@ class FoodReceipts(unittest.TestCase):
                 self.finish()
 
         self.home.nav.click.side_effect = click
-        frame, stock = self.home.claim_food(None, self.name, 0, 0)
+        with self.assertRaisesRegex(Stopped, "领取结果未能核对"):
+            self.home.claim_food(None, self.name, 0, 0)
+        self.assertEqual(self.home.nav.click.call_count, 1)
+        pending = self.ledger.pending()
+        frame, stock = self.home.recover_food_claim(pending["id"], json.loads(pending["payload"]))
         self.assertEqual(stock, 8)
         self.assertEqual(self.home.nav.click.call_count, 2)
         self.assertEqual(self.ledger.count("food_claim"), 1)
         self.assertIsNone(self.ledger.pending())
+
+    def test_four_portion_finish_animates_then_claims_once_after_stable_reads(self):
+        reads = [None, (4, self.icon), None, (4, self.icon), (4, self.icon)]
+
+        def row(*_):
+            return reads.pop(0) if reads else ((4, self.icon) if self.ready else None)
+
+        def click(*_):
+            self.assertFalse(reads)
+            self.assertEqual(json.loads(self.ledger.pending()["payload"])["stock_target"], 4)
+            self.ready, self.stock = False, 4
+
+        self.home.ready_food_slot.side_effect = row
+        self.home.nav.click.side_effect = click
+        self.assertEqual(self.home.claim_food(None, self.name, 0, 0, expected_amount=4)[1], 4)
+        self.home.nav.click.assert_called_once()
+        self.assertIsNone(self.ledger.pending())
+
+    def test_preclaim_never_adopts_a_replaced_slot_or_different_recipe(self):
+        replacement = np.full_like(self.icon, 255)
+        for rows, names in (
+            ([(4, self.icon), None, (4, replacement)], [self.name] * 3),
+            ([(4, self.icon), (3, self.icon)], [self.name] * 2),
+            ([(4, self.icon), (4, self.icon)], [self.name, "普通玉米煎饼"]),
+        ):
+            with self.subTest(names=names):
+                self.home.ready_food_slot.side_effect = rows
+                self.home.fac.product.side_effect = [(name, 0, 1) for name in names]
+                with self.assertRaises(Unavailable):
+                    self.home.claim_food(None, self.name, 0, 0, expected_amount=4)
+                self.assertEqual(self.ledger.last_action_id(), 0)
+                self.home.nav.click.assert_not_called()
+
+    def test_unreadable_or_wrong_batch_stops_before_receipt(self):
+        for row in (None, (3, self.icon)):
+            self.home.ready_food_slot.side_effect = None
+            self.home.ready_food_slot.return_value = row
+            with self.assertRaisesRegex(Unavailable, "未连续核实"):
+                self.home.claim_food(None, self.name, 0, 0, expected_amount=4)
+            self.assertEqual(self.ledger.last_action_id(), 0)
+            self.home.nav.click.assert_not_called()
+
+    def test_empty_slot_without_full_new_batch_in_stock_preserves_receipt(self):
+        def partial(*_):
+            self.ready, self.stock = False, 3
+
+        self.home.nav.click.side_effect = partial
+        with self.assertRaisesRegex(Stopped, "领取结果未能核对"):
+            self.home.claim_food(None, self.name, 0, 0, expected_amount=8)
+        pending = self.ledger.pending()
+        self.stock = 8
+        self.assertEqual(self.home.recover_food_claim(pending["id"], json.loads(pending["payload"]))[1], 8)
+        self.home.nav.click.assert_called_once()
+
+    def test_reopened_kitchen_uses_verified_unclaimed_batch_for_stock_target(self):
+        prior = self.ledger.begin("cook", dict(item=self.name, count=8, before=0))
+        self.ledger.finish(prior, "verified", "")
+        self.assertIsNone(self.ledger.unclaimed_food_batch("2000-01-01", self.name, 0))
+        self.assertIsNone(self.ledger.unclaimed_food_batch(self.ledger.day, self.name, 3))
+        self.assertIsNone(self.ledger.unclaimed_food_batch(self.ledger.day, "其他菜品", 0))
+
+        def click(*_):
+            self.assertEqual(json.loads(self.ledger.pending()["payload"])["stock_target"], 8)
+            self.finish()
+
+        self.home.nav.click.side_effect = click
+        self.assertEqual(self.home.claim_food(None, self.name, 0, 0)[1], 8)
+        self.assertIsNone(self.ledger.unclaimed_food_batch(self.ledger.day, self.name, 0))
+        self.home.nav.click.assert_called_once()
 
     def test_changed_unclaimed_slot_and_previous_retry_limit_preserve_receipt(self):
         payload = {

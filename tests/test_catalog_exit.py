@@ -4,7 +4,7 @@ from unittest.mock import Mock, call, patch
 from PIL import Image
 
 from merchant.field import Field
-from merchant.map_close import top_right_close_button
+from merchant.map_close import catalog_entry_button, top_right_close_button
 from merchant.navigation import Navigation, SceneUnavailable
 from merchant.ocr import OCR
 from merchant.vision import Reader
@@ -16,6 +16,44 @@ class CatalogueReturn(unittest.TestCase):
         self.game = Mock()
         self.nav = Navigation(self.game, Mock())
         self.nav.scene = lambda frame: frame
+
+    def test_recover_catalog_from_overlap_with_settling_map_and_ignored_first_click(self):
+        frames = ["map", "map_overlap", "unknown"] + ["map"] * 7 + ["catalog"]
+        self.game.frame.side_effect = frames
+        point = (2469, 953)
+        with patch("merchant.navigation.catalog_entry_button", return_value=point):
+            self.assertEqual(self.nav.go("catalog"), "catalog")
+        self.assertEqual(self.game.click.call_args_list, [call(*point), call(*point)])
+        self.game.hold.assert_not_called()
+
+    def test_catalog_entry_disappears_while_resource_details_open(self):
+        frames = ["map", "resource_details", "resource_details", "map", "map", "map", "catalog"]
+        self.game.frame.side_effect = frames
+        point = (2469, 953)
+        with patch("merchant.navigation.catalog_entry_button", return_value=point):
+            self.assertEqual(self.nav.go("catalog"), "catalog")
+        self.game.click.assert_called_once_with(*point)
+        self.game.hold.assert_called_once_with("ESC", 0.10)
+
+    def test_missing_entry_on_recognized_map_never_clicks_the_canvas(self):
+        self.game.frame.return_value = "map"
+        with (
+            patch("merchant.navigation.catalog_entry_button", return_value=None),
+            patch("merchant.navigation.time.monotonic", side_effect=[0, 1, 2, 13]),
+            self.assertRaisesRegex(SceneUnavailable, "0 次"),
+        ):
+            self.nav.go("catalog")
+        self.game.click.assert_not_called()
+
+    def test_real_entry_visible_on_map_and_hidden_behind_editor(self):
+        path = ROOT / "data/calibration/map.png"
+        if not path.is_file():
+            self.skipTest("缺少地图校准帧")
+        with Image.open(path) as im, Image.open(ROOT / "tests/fixtures/map-pin-editor-open.jpg") as editor:
+            for width in (960, 1280, 1920, 2560):
+                size = (width, width * 9 // 16)
+                self.assertEqual(catalog_entry_button(im.resize(size).resize((2560, 1440))), (2469, 953))
+                self.assertIsNone(catalog_entry_button(editor.resize(size).resize((2560, 1440))))
 
     def test_transfer_then_m_can_restore_catalogue_without_clicking_its_entry(self):
         self.game.frame.side_effect = ["world", "catalog", "catalog"]

@@ -32,6 +32,45 @@ def world_gray(frame):
     return np.asarray(frame.convert("L").resize((640, 360), Image.Resampling.BILINEAR))
 
 
+class LandingStability:
+    """Observe settled terrain during descent, then again with the character HUD."""
+
+    def __init__(self):
+        self.phase = None
+        self.anchor = None
+        self.since = 0.0
+        self.sampled_at = 0.0
+        self.still_samples = 0
+
+    def settled(self, phase, frame, now):
+        if self.phase != phase or now - self.sampled_at > 3:
+            self.phase, self.anchor, self.since = phase, frame, now
+            self.sampled_at, self.still_samples = now, 0
+            return False
+        if now - self.sampled_at < 0.4:
+            return False
+        self.sampled_at = now
+        before, after = world_gray(self.anchor), world_gray(frame)
+
+        def stationary(left, top, right, bottom, minimum):
+            a, b = before[top:bottom, left:right], after[top:bottom, left:right]
+            return min(a.std(), b.std()) >= 6 and cv2.matchTemplate(
+                a, b, cv2.TM_CCOEFF_NORMED
+            )[0, 0] >= minimum
+
+        # Independently track the lower body against the ground and textured
+        # scenery on either side. The camera can settle before the avatar,
+        # while a nearby moving enemy can fill the entire outer flank.
+        if (stationary(255, 197, 383, 300, 0.82)
+                and (stationary(210, 140, 255, 220, 0.93) or stationary(190, 220, 250, 300, 0.93))
+                and (stationary(380, 140, 430, 220, 0.93) or stationary(380, 220, 440, 300, 0.93))):
+            self.still_samples += 1
+            return self.still_samples >= 2 and now - self.since >= 0.85
+        self.anchor, self.since = frame, now
+        self.still_samples = 0
+        return False
+
+
 def marker_displacement(before, after, old, new):
     """Return badge displacement beyond camera motion, in 2560-wide reference pixels.
 

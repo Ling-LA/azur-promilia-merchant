@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+
+from PIL import Image
 
 from merchant.pantry_digits import pantry_digits
 from merchant.vision import Reader
@@ -30,6 +33,16 @@ class PantryDigits(unittest.TestCase):
         for size in ((2560, 1440), (960, 540)):
             scaled = frame.resize(size).resize(frame.size)
             self.assertEqual(pantry_digits(self.reader, scaled, 0), (None, 1))
+
+    def test_full_pantry_preserves_food_values_and_entire_stack_counts(self):
+        with Image.open(Path(__file__).parent / "fixtures/dining-eight-stacks.webp") as strip:
+            original = Image.new("RGB", (2560, 1440))
+            original.paste(strip, (448, 1183))
+        expected = [(27, 20), (2, 3), (2, 17), (2, 350), (2, 618), (2, 309), (2, 231), (5, 2)]
+        for width in (2560, 1920, 1280, 960):
+            with self.subTest(width=width):
+                frame = original.resize((width, width * 9 // 16)).resize(original.size)
+                self.assertEqual([pantry_digits(self.reader, frame, i) for i in range(8)], expected)
 
     def test_empty_quantity_is_not_inferred_from_food_appearance(self):
         frame = self.table.copy()

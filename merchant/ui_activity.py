@@ -206,6 +206,9 @@ _STAMP = re.compile(
 
 
 def _category(text):
+    if text.startswith(("任务停止 · 面板后台已关闭", "任务停止 · 后台运行已关闭",
+                        "任务停止 · 已停止等待游戏启动")):
+        return "warning"
     if text.startswith(("Traceback", "任务停止", "任务失败")):
         return "warning" if "F8" in text else "error"
     if any(
@@ -351,6 +354,7 @@ _FIELD_PHASES = {
     "核对采集结果",
     "选择采集点",
     "脱离战斗",
+    "自动战斗",
     "恢复采集",
 }
 
@@ -459,7 +463,12 @@ class ActivityState:
             phase = "等待重试"
         elif "上一笔操作尚未核实" in text:
             phase = "核对上笔流水"
-        elif "采集遇敌" in text or "正在撤离" in text:
+        elif text.startswith("普通遇敌，开始自动战斗"):
+            phase = "自动战斗"
+        elif any(
+            word in text
+            for word in ("采集遇敌", "正在撤离", "向战场边界移动", "开始脱离战场")
+        ):
             phase = "脱离战斗"
         elif text.startswith("游戏日 ") and "已结束" in text:
             phase = "切换游戏日"

@@ -139,7 +139,8 @@ class SiblingOption:
             return self, current[0], current[1]
         # The preceding receipt is settled. Moving the wheel alone cannot
         # identify another copy: the former neighbour must pass across F.
-        field.g.wheel(-self.direction)
+        if not field.scroll_prompt(field.prompt_key_offset(current[0]), -self.direction):
+            return None
         field.g.sleep(0.22)
         selected = self.observe(field, sprite)
         above, below = self.slots
@@ -155,9 +156,9 @@ class SiblingOption:
         if field.selected_prompt_key(frame) and same_close_marker(
             self.marker, field.marker(frame, sprite, self.marker)
         ):
-            field.g.wheel(self.direction)
-            field.g.sleep(0.22)
-            self.observe(field, sprite)
+            if field.scroll_prompt(field.prompt_key_offset(frame), self.direction):
+                field.g.sleep(0.22)
+                self.observe(field, sprite)
         return None
 
 

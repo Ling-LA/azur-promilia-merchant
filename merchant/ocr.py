@@ -1,5 +1,6 @@
 import atexit
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -8,6 +9,11 @@ import tempfile
 from threading import Lock, Thread
 
 from PIL import Image, ImageOps
+
+
+# zh-Hans OCR can alternate between scripts for the same in-game glyphs.
+# Keep item and recipe names consistent across the board, detail and workshop.
+SCRIPT_VARIANTS = str.maketrans({"風": "风", "銅": "铜", "錠": "锭"})
 
 
 class OCRUnavailable(RuntimeError):
@@ -94,6 +100,22 @@ class OCR:
         result = json.loads(line)
         if "error" in result:
             raise RuntimeError(result["error"])
+        # WinRT word boxes use deskewed axes. Rotate around the centre of
+        # the bitmap used for OCR, including cropped images and label sheets.
+        angle = math.radians(result.get("angle") or 0)
+        if angle:
+            cos, sin = math.cos(angle), math.sin(angle)
+            mid_x, mid_y = result["width"] / 2, result["height"] / 2
+        for word in result["words"]:
+            word[0] = word[0].translate(SCRIPT_VARIANTS)
+            if angle:
+                x, y, width, height = word[1:]
+                dx, dy = x + width / 2 - mid_x, y + height / 2 - mid_y
+                cx = mid_x + cos * dx - sin * dy
+                cy = mid_y + sin * dx + cos * dy
+                box_w = abs(cos) * width + abs(sin) * height
+                box_h = abs(sin) * width + abs(cos) * height
+                word[1:] = [cx - box_w / 2, cy - box_h / 2, box_w, box_h]
         return result["words"]
 
     def words(self, image):

@@ -14,7 +14,7 @@ from merchant import strategy
 class SatietySettingsTests(unittest.TestCase):
     def test_feed_and_manual_cook_keep_their_distinct_arguments(self):
         cfg = dict(
-            strategy.policy(),
+            strategy.policy({}),
             food_target_satiety=6250,
             food_recipe="惊奇爆谷",
             food_batch=7,

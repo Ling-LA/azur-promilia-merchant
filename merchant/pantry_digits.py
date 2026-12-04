@@ -1,6 +1,7 @@
 """Read the satiety badge and full stock number on a dining inventory card."""
 
 from functools import lru_cache
+import re
 
 import cv2
 import numpy as np
@@ -48,3 +49,20 @@ def pantry_digits(reader, frame, index):
     count = readings[0] if len(readings) >= 3 and len(set(readings)) == 1 else None
     effect = effects.pop() if len(effects) == 1 else None
     return effect, count if count else None
+
+
+def read_pantry_effect(ocr, frame, index):
+    """Read the white label strokes when a card has shifted to a new slot."""
+    x = 190 * index
+    label = frame.crop((480 + x, 1199, 593 + x, 1224)).getchannel("B")
+    readings = []
+    for cutoff in (180, 195, 210):
+        ink = label.point(lambda pixel: 0 if pixel > cutoff else 255)
+        enlarged = ink.resize((452, 100), Image.Resampling.LANCZOS)
+        text = "".join(row[0] for row in ocr.words(enlarged)).replace(" ", "")
+        match = re.search(r"值[+＋十]([1-9]\d{0,3})[。，·.]*$", text)
+        if match:
+            readings.append(int(match[1]))
+    if len(readings) >= 2 and len(set(readings)) == 1:
+        return readings[0]
+    return None

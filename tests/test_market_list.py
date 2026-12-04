@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 from PIL import Image, ImageDraw
 
+from merchant.background import BackgroundGame
 from merchant.engine import Runner
 from merchant.market_list import (
     market_first_row_aligned,
@@ -102,3 +103,52 @@ class MarketListReplay(unittest.TestCase):
         with self.assertRaises(SceneUnavailable):
             self.runner.top()
         self.runner.g.scroll.assert_not_called()
+
+    def test_background_swipes_only_in_the_card_gutter_and_verifies_both_ends(self):
+        game = self.runner.g = Mock(spec=BackgroundGame)
+        game.uses_background_touch = True
+        game.frame.side_effect = lambda: self.page
+        self.page = self.bottom
+        moves = []
+
+        def drag(start, end):
+            self.assertEqual(start[0], end[0])
+            self.assertTrue(1300 < start[0] < 1316)
+            self.assertTrue(all(346 < y < 1160 for _, y in (start, end)))
+            self.assertTrue(0 < abs(end[1] - start[1]) <= 320)
+            moves.append((start, end))
+            self.page = self.top if end[1] > start[1] else self.bottom
+
+        game.drag.side_effect = drag
+        pages = list(self.runner.pages())
+        self.assertEqual(len(pages), 2)
+        self.assertEqual(pages[-1]["products"][-1]["name"], "空脉叶片")
+        self.assertTrue(any(end[1] > start[1] for start, end in moves))
+        self.assertTrue(any(end[1] < start[1] for start, end in moves))
+        self.assertNotEqual(moves[-1], moves[-2])
+        game.scroll.assert_not_called()
+        game.click.assert_not_called()
+
+    def test_background_rechecks_market_before_every_gesture(self):
+        game = self.runner.g = Mock(spec=BackgroundGame)
+        game.uses_background_touch = True
+        game.frame.return_value = Image.new("RGB", self.top.size, "black")
+        with self.assertRaises(SceneUnavailable):
+            self.runner.scroll(-3)
+        game.drag.assert_not_called()
+        game.scroll.assert_not_called()
+
+    def test_aligned_background_uses_wheel_only_in_verified_market_gutter(self):
+        game = self.runner.g
+        game.uses_background_touch = game.uses_aligned_pointer = True
+        self.runner.scroll(3)
+        game.scroll.assert_called_once_with(1308, 760, 3)
+        self.runner.scroll(-2, alternate=True)
+        game.scroll.assert_called_with(1308, 845, -2)
+        game.scroll.reset_mock()
+        self.page = Image.new("RGB", self.top.size, "black")
+        self.runner.scroll(0)
+        with self.assertRaises(SceneUnavailable):
+            self.runner.scroll(2)
+        game.scroll.assert_not_called()
+        game.drag.assert_not_called()

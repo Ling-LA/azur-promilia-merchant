@@ -66,6 +66,44 @@ class SelectedResourceRowReplay(unittest.TestCase):
         self.game.wheel.assert_not_called()
         self.game.hold.assert_not_called()
 
+    def test_background_click_uses_verified_selected_tree_and_keeps_work_receipt(self):
+        self.game.uses_aligned_pointer = True
+        self.game.frame.return_value = self.second.copy()
+        reached = {"pick_marker": self.marker, "candidate_marker": self.marker, "same_rows": (1, 0)}
+        frame, evidence = self.field.pick_guard(
+            "硬木", self.sprite, reached, self.second, self.tree, None, None
+        )
+        self.assertEqual(evidence["row"], list(self.tree))
+        self.assertEqual(evidence["same_rows"], [1, 0])
+        self.field.wait_for_work = Mock()
+        health = object()
+        self.field.harvest("硬木", True, health, 44, frame)
+        self.game.click.assert_called_once_with(1642, 831)
+        self.game.hold.assert_not_called()
+        self.field.wait_for_work.assert_called_once_with("硬木", health, 44)
+
+    def test_background_guard_does_not_accept_reused_frame_or_another_identical_row(self):
+        self.game.uses_aligned_pointer = True
+        for guard in (self.second, self.first):
+            with self.subTest(same_frame=guard is self.second):
+                evidence = self.field.first_pick_evidence(
+                    "硬木", self.sprite, self.marker, self.second, guard,
+                    expected=self.tree, origin=self.marker
+                )
+                self.assertNotIn("row", evidence)
+        self.game.click.assert_not_called()
+        self.game.hold.assert_not_called()
+
+    def test_background_missing_selected_row_never_dispatches_an_interaction(self):
+        self.game.uses_aligned_pointer = True
+        with self.assertRaises(PickupPromptChanged):
+            self.field.harvest("月麻", False, None, 42, Image.new("RGB", (2560, 1440)))
+        self.game.click.assert_not_called()
+        self.game.hold.assert_not_called()
+        self.field.scroll_prompt(72, -1)
+        self.game.scroll.assert_called_once_with(1642, 831, -1)
+        self.game.wheel.assert_not_called()
+
     def test_guard_refuses_rank_change_between_two_identical_named_trees(self):
         self.nav.wait = Mock(return_value=(self.second, "world"))
         reached = {

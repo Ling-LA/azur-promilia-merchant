@@ -42,13 +42,21 @@ class WorkFeedbackReplay(unittest.TestCase):
             return_value={"marker": [1280, 720, 3], "row": ["pickup", "材料"]}
         )
 
-    def run_pick(self, work, bars):
+    def run_pick(self, work, bars, item="硬木"):
         self.f.pick_prompt = Mock(return_value=(self.before, work))
         with patch(
             "merchant.field.health_bars",
             side_effect=lambda frame: [] if frame is self.before else bars(self.clock),
         ):
-            return self.f.run("硬木", pick=True, points=1, target_stock=12)
+            return self.f.run(item, pick=True, points=1, target_stock=12)
+
+    def test_exact_flax_pickup_tracks_next_node_despite_an_unrelated_green_bar(self):
+        self.f.first_pick_evidence.return_value["row"] = ["pickup", "月麻"]
+        self.switch_time = 1.4
+        result = self.run_pick(False, lambda t: [(1350, 600, 21 if t < 1.2 else 8)], "月麻")
+        self.assertLess(self.clock, 6)
+        self.assertEqual((result["points"], result["collected"]), (1, 1))
+        self.assertNotIn("像素后消失", self.f.db.finish.call_args.args[2])
 
     def test_expected_tool_without_bar_reconciles_after_six_seconds_not_ninety(self):
         result = self.run_pick(True, lambda t: [])

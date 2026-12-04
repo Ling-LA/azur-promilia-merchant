@@ -29,6 +29,8 @@ class Ledger:
         self.db = sqlite3.connect(self.base / "merchant.sqlite", timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS workshop_icons(
+                item TEXT PRIMARY KEY, icon BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS quotes(
                 day TEXT, name TEXT, price INTEGER, qty INTEGER, rise INTEGER,
                 PRIMARY KEY(day,name));
@@ -38,6 +40,9 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS home_maintenance(
                 day TEXT NOT NULL, stage TEXT NOT NULL, completed_at TEXT, due_at TEXT NOT NULL,
                 PRIMARY KEY(day,stage));
+            CREATE TABLE IF NOT EXISTS food_refill(
+                day TEXT PRIMARY KEY, configured_target INTEGER NOT NULL,
+                capacity INTEGER NOT NULL, trigger_value INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS unavailable_order_sources(
                 day TEXT NOT NULL, card TEXT NOT NULL, slot INTEGER NOT NULL, item TEXT NOT NULL,
                 have INTEGER NOT NULL, want INTEGER NOT NULL,
@@ -103,6 +108,38 @@ class Ledger:
             )
         return due
 
+    def food_refill_goal(self, day):
+        row = self.db.execute(
+            "SELECT configured_target,capacity FROM food_refill WHERE day=?", (day,)
+        ).fetchone()
+        return tuple(row) if row else None
+
+    def start_food_refill(self, day, configured_target, capacity, value):
+        if not 0 <= value < min(1000, capacity, configured_target):
+            raise ValueError("补餐记录需要低于触发门槛和目标的饱腹值")
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO food_refill(day,configured_target,capacity,trigger_value) "
+                "VALUES(?,?,?,?)", (day, configured_target, capacity, value),
+            )
+
+    def clear_food_refill(self, day):
+        with self.db:
+            self.db.execute("DELETE FROM food_refill WHERE day=?", (day,))
+
+    def unclaimed_food_batch(self, day, selected, before):
+        row = self.db.execute(
+            "SELECT kind,payload FROM actions WHERE day=? AND status='verified' "
+            "AND kind IN ('cook','food_claim') ORDER BY id DESC LIMIT 1", (day,),
+        ).fetchone()
+        if row is None or row["kind"] != "cook":
+            return None
+        batch = json.loads(row["payload"])
+        count = batch.get("count")
+        if (batch.get("item"), batch.get("before")) == (selected, before) and type(count) is int and count > 0:
+            return count
+        return None
+
     @contextmanager
     def exclusive(self):
         import msvcrt
@@ -149,6 +186,21 @@ class Ledger:
         return self.db.execute(
             "SELECT * FROM actions WHERE status='pending' ORDER BY id LIMIT 1"
         ).fetchone()
+
+    def last_action_id(self):
+        return self.db.execute("SELECT COALESCE(MAX(id), 0) FROM actions").fetchone()[0]
+
+    def verified_gather_points_since(self, item, number):
+        rows = self.db.execute(
+            "SELECT payload FROM actions WHERE id>? AND kind='field_gather' AND status='verified'",
+            (number,),
+        )
+        total = 0
+        for row in rows:
+            payload = json.loads(row["payload"])
+            if payload.get("item") == item:
+                total += payload.get("confirmed_points", 0)
+        return total
 
     def begin(self, kind, payload):
         with self.db:
@@ -215,6 +267,43 @@ class Ledger:
             "SELECT COUNT(*) FROM actions WHERE day=? AND kind=? AND status='verified'",
             (self.day, kind),
         ).fetchone()[0]
+
+    def workshop_claim_target(self, number, day, item, slot):
+        """Find the verified batch for a legacy claim without a recorded count."""
+        row = self.db.execute(
+            "SELECT kind,payload FROM actions WHERE day=? AND id<? AND status='verified' "
+            "AND kind IN ('claim','craft') AND json_extract(payload,'$.item')=? "
+            "ORDER BY id DESC LIMIT 1", (day, number, item),
+        ).fetchone()
+        if row is None or row["kind"] != "craft":
+            return None
+        batch = json.loads(row["payload"])
+        start, count = batch.get("stock_before"), batch.get("batches")
+        if batch.get("queue_slot") == slot and type(start) is int and start >= 0 and type(count) is int and count > 0:
+            return start + count
+        return None
+
+    def workshop_order_cards(self, day):
+        """Protect today's queued orders from refresh until they leave the board."""
+        cards = set()
+        rows = self.db.execute(
+            "SELECT kind,json_extract(payload,'$.order_card') AS card FROM actions "
+            "WHERE day=? AND status='verified' AND kind IN ('craft','submit','refresh') "
+            "AND json_extract(payload,'$.order_card') IS NOT NULL ORDER BY id", (day,),
+        )
+        for kind, card in rows:
+            if kind == "craft":
+                cards.add(card)
+            else:
+                cards.discard(card)
+        return cards
+
+    def workshop_icons(self):
+        return self.db.execute("SELECT item,icon FROM workshop_icons")
+
+    def learn_workshop_icon(self, item, icon):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO workshop_icons VALUES(?,?)", (item, icon))
 
     def remember_unavailable_order_source(self, day, card, slot, need):
         with self.db:

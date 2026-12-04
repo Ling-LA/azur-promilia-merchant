@@ -10,6 +10,7 @@ from merchant.engine import (
     Runner,
     market_cart_icon_matches,
     market_cart_slots,
+    market_source_removed,
     verified,
 )
 from merchant.facility import Facility, FieldSource, compact_ratio
@@ -53,7 +54,7 @@ class MerchantTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.db = Ledger(Path(temp.name))
         self.addCleanup(self.db.db.close)
-        self.cfg = policy()
+        self.cfg = policy({})
         self.high = card(0, 160000, 0, 15, "高级")
         self.low = card(1, 15000, 0, 20, "普通")
         self.board = dict(
@@ -510,14 +511,25 @@ class MerchantTests(unittest.TestCase):
 
     def test_daily_history_and_reserves(self):
         self.db.db.execute(
-            "INSERT INTO quotes VALUES (date(?,'-1 day'),'软木',1,20,0)", (self.db.day,)
+            "INSERT INTO quotes VALUES (date(?,'-1 day'),'森镜木鼓',1,20,0)", (self.db.day,)
         )
-        p = dict(name="软木", price=2, qty=500, rise=0)
+        p = dict(name="森镜木鼓", price=2, qty=500, rise=0)
         self.db.prices([p])
         self.assertEqual(sale_value(p, self.db, self.cfg, False), 1000)
         self.assertIsNone(sale_value(p, self.db, self.cfg, True))
-        self.cfg["keep_stock"] = {"软木": 1}
+        self.cfg["keep_stock"] = {"森镜木鼓": 1}
         self.assertIsNone(sale_value(p, self.db, self.cfg, False))
+
+    def test_dish_reservations_cover_recipe_families_and_respect_exact_grade(self):
+        stack = dict(name="优质玉米煎饼", price=20, qty=60, rise=80)
+        for reserved, allowed in (("玉米煎饼", False), ("优质玉米煎饼", False), ("普通玉米煎饼", True)):
+            with self.subTest(reserved=reserved):
+                cfg = dict(self.cfg, keep_stock={reserved: 1})
+                self.assertEqual(bool(sale_value(stack, self.db, cfg, False)), allowed)
+                self.assertEqual(bool(sale_value(stack, self.db, self.cfg, False, {reserved})), allowed)
+        meal = dict(stack, name="璐璐卡爱心药膳(改)")
+        cfg = dict(self.cfg, keep_stock={"璐璐卡爱心药膳（改）": 1})
+        self.assertIsNone(sale_value(meal, self.db, cfg, False))
 
     def test_unverified_actions_survive_restart(self):
         n = self.db.begin("sell", {"total": 2016})
@@ -591,6 +603,7 @@ class MerchantTests(unittest.TestCase):
         runner.pages = lambda: iter([copy.deepcopy(state)])
         game.frame.side_effect = lambda: cart_frame(int(state["income"] > 0))
         reader.scene.return_value = "market"
+        reader.sale_receipt.side_effect = lambda *_: copy.deepcopy(state)
         reader.market_cart_fields.side_effect = lambda _: (
             state["income"],
             tuple(p["name"] for p in state["products"]),
@@ -606,29 +619,32 @@ class MerchantTests(unittest.TestCase):
                 self.fail("意外的出售操作")
 
         runner.facility.click = cart_click
-        self.assertFalse(runner.market(False, True)["candidates"])
+        with patch("merchant.engine.market_cart_icon_matches", return_value=True):
+            self.assertFalse(runner.market(False, True)["candidates"])
         self.assertEqual(self.db.count("sell"), 1)
         self.assertIsNone(self.db.pending())
 
     def test_saved_sale_filter_limits_automatic_sales_but_records_all_quotes(self):
-        runner = Runner(Mock(), Mock(), self.db, dict(self.cfg, sale_only="乙"))
+        runner = Runner(Mock(), Mock(), self.db, dict(self.cfg, sale_only="密文环饰，轻羽冠"))
         # Both qualify for sale. The full weekly quota leaves candidates observable
         # without issuing a sale input.
         products = [
             dict(name=name, qty=60, price=20, rise=35, x=x, y=420)
-            for name, x in (("甲", 1000), ("乙", 1300))
+            for name, x in (("耀目的金麦", 1000), ("密文环饰", 1300), ("轻羽冠", 1300), ("闪锡矿", 1000))
         ]
         state = dict(scene="market", week=(100, 100), products=products)
         runner.page = Mock()
         runner.pages = Mock(side_effect=lambda: iter([state]))
         for execute, explicit, expected in (
-            (True, None, {"乙"}),
-            (True, "甲", {"甲"}),
-            (False, None, {"甲", "乙"}),
+            (True, None, {"密文环饰", "轻羽冠"}),
+            (True, "耀目的金麦", {"耀目的金麦"}),
+            (True, "耀目的金麦, 轻羽冠，闪锡矿,轻羽冠", {"耀目的金麦", "轻羽冠"}),
+            (True, "金麦,羽冠", set()),
+            (False, None, {"耀目的金麦", "密文环饰", "轻羽冠"}),
         ):
             with self.subTest(execute=execute, only=explicit):
                 result = runner.market(False, execute, only=explicit)
-                self.assertEqual(result["quotes"], 2)
+                self.assertEqual(result["quotes"], 4)
                 self.assertEqual({p["name"] for p in result["candidates"]}, expected)
         runner.g.click.assert_not_called()
 
@@ -636,7 +652,7 @@ class MerchantTests(unittest.TestCase):
         runner = Runner(Mock(), Mock(), self.db, self.cfg, log=Mock())
         stacks = [
             dict(name=name, qty=qty, price=20, rise=35, x=x, y=420)
-            for name, qty, x in [("甲", 70, 1000), ("乙", 60, 1300), ("丙", 50, 1600)]
+            for name, qty, x in [("密文环饰", 70, 1000), ("耀目的金麦", 60, 1300), ("普通玉米煎饼", 50, 1600)]
         ]
         state = dict(
             scene="market",
@@ -653,6 +669,7 @@ class MerchantTests(unittest.TestCase):
         runner.page = Mock(return_value=read())
         runner.read = read
         runner.r.read.side_effect = lambda *args: read()
+        runner.r.sale_receipt.side_effect = lambda *_: read()
         runner.pages = Mock(side_effect=lambda: iter([read()]))
         runner.market_offers = Mock(wraps=runner.market_offers)
         runner.g.frame.side_effect = lambda: cart_frame(int(state["income"] > 0))
@@ -686,7 +703,7 @@ class MerchantTests(unittest.TestCase):
 
     def test_market_relocation_skips_clipped_target_before_complete_card(self):
         runner = Runner(Mock(), Mock(), self.db, self.cfg, log=Mock())
-        product = dict(name="商品", qty=60, price=20, rise=35, x=1055, y=420)
+        product = dict(name="密文环饰", qty=60, price=20, rise=35, x=1055, y=420)
         clipped = dict(product, y=1091, price=2)
         full = dict(
             scene="market",
@@ -709,7 +726,7 @@ class MerchantTests(unittest.TestCase):
 
     def test_market_never_changes_a_preexisting_cart_even_if_income_reads_zero(self):
         runner = Runner(Mock(), Mock(), self.db, self.cfg, log=Mock())
-        product = dict(name="商品", qty=60, price=20, rise=35, x=1055, y=420)
+        product = dict(name="密文环饰", qty=60, price=20, rise=35, x=1055, y=420)
         full = dict(
             scene="market",
             week=(0, 100000),
@@ -738,14 +755,15 @@ class MerchantTests(unittest.TestCase):
             (None, ("其它商品",)),
             (1200, ("其它商品",)),
         ]
-        self.assertTrue(runner.verify_market_cart(cart_frame(), {}, target))
+        with patch("merchant.engine.market_cart_icon_matches", return_value=True):
+            self.assertTrue(runner.verify_market_cart(cart_frame(), {}, target, ("商品", "其它商品")))
         runner.g.click.assert_not_called()
         runner.r.read.assert_not_called()
 
     def test_reverted_stack_allows_next_sale_and_is_deferred_until_next_run(self):
         runner = Runner(Mock(), Mock(), self.db, self.cfg)
-        first = dict(name="甲", qty=60, price=30, rise=35, x=1055, y=420)
-        second = dict(first, name="乙", qty=50, x=1496)
+        first = dict(name="耀目的金麦", qty=60, price=30, rise=35, x=1055, y=420)
+        second = dict(first, name="森镜木鼓", qty=50, x=1496)
         available = [first, second]
 
         def market():
@@ -767,10 +785,10 @@ class MerchantTests(unittest.TestCase):
         result = runner.market(False, True)
         self.assertEqual((result["sold"], result["retry"]), (1, True))
         self.assertEqual(
-            result["deferred"], [dict(name="甲", qty=60, price=30, total=1800)]
+            result["deferred"], [dict(name="耀目的金麦", qty=60, price=30, total=1800)]
         )
         self.assertEqual(runner.verify_market_cart.call_count, 2)
-        self.assertEqual(runner.transact.call_args.args[1]["name"], "乙")
+        self.assertEqual(runner.transact.call_args.args[1]["name"], "森镜木鼓")
 
     def test_staged_market_cart_undo_only_its_own_single_item_then_verify_empty(self):
         for slots, same, undo in ((1, True, True), (1, False, False), (2, True, False)):
@@ -785,18 +803,18 @@ class MerchantTests(unittest.TestCase):
                 ):
                     if undo:
                         self.assertFalse(
-                            runner.verify_market_cart(cart_frame(), {}, target)
+                                runner.verify_market_cart(cart_frame(), {}, target, ("商品",))
                         )
                         runner.g.click.assert_called_once_with(1884, 465)
                     else:
                         with self.assertRaises(Stopped):
-                            runner.verify_market_cart(cart_frame(), {}, target)
+                            runner.verify_market_cart(cart_frame(), {}, target, ("商品",))
                         runner.g.click.assert_not_called()
                 self.assertIsNone(self.db.pending())
 
     def test_only_reverted_stack_keeps_original_quotes_without_second_full_scan(self):
         runner = Runner(Mock(), Mock(), self.db, self.cfg)
-        stack = dict(name="青铜锭", qty=162, price=18, rise=35, x=1055, y=420)
+        stack = dict(name="普通玉米煎饼", qty=162, price=18, rise=35, x=1055, y=420)
         state = dict(
             scene="market",
             week=(129712, 10000000),
@@ -814,7 +832,7 @@ class MerchantTests(unittest.TestCase):
         runner.transact = Mock()
         result = runner.market(False, True)
         self.assertEqual(
-            result["deferred"], [dict(name="青铜锭", qty=162, price=18, total=2916)]
+            result["deferred"], [dict(name="普通玉米煎饼", qty=162, price=18, total=2916)]
         )
         self.assertTrue(result["retry"])
         self.assertEqual((result["quotes"], result["sold"]), (1, 0))
@@ -836,9 +854,10 @@ class MerchantTests(unittest.TestCase):
                 runner.r.market_cart_fields.side_effect = fields
                 runner.r.market_cart_amount.side_effect = fallback
                 runner.restore_market_cart = Mock()
-                self.assertEqual(
-                    runner.verify_market_cart(cart_frame(), {}, target), accepted
-                )
+                with patch("merchant.engine.market_cart_icon_matches", return_value=True):
+                    self.assertEqual(
+                        runner.verify_market_cart(cart_frame(), {}, target, ("青铜锭", "风铜锭")), accepted
+                    )
                 if not accepted:
                     runner.restore_market_cart.assert_called_once()
                     self.assertIn(
@@ -885,6 +904,10 @@ class ScreenTests(unittest.TestCase):
 
     def test_cart_controls_and_item_identity_on_saved_market_screens(self):
         bag, cart = self.frame("uncart"), self.frame("cart")
+        _, bag_names = self.reader.market_cart_fields(bag)
+        _, cart_names = self.reader.market_cart_fields(cart)
+        self.assertTrue(market_source_removed(bag_names, cart_names, "密文环饰"))
+        self.assertFalse(market_source_removed(bag_names, cart_names, "软木板"))
         for size in ((2560, 1440), (1280, 720), (960, 540)):
             with self.subTest(size=size):
                 empty = bag.resize(size).resize(bag.size)
@@ -896,6 +919,32 @@ class ScreenTests(unittest.TestCase):
                     self.assertEqual(
                         market_cart_icon_matches(empty, item, selected), i == 0
                     )
+
+    def test_empty_market_income_on_compressed_720p_frames(self):
+        from merchant.window import normalize_frame
+
+        for name in ("market-list-top.webp", "market-list-last.webp"):
+            with Image.open(ROOT / "tests/fixtures" / name) as image:
+                frame = normalize_frame(image.convert("RGB"))
+            with self.subTest(frame=name):
+                receipt = self.reader.sale_receipt(frame)
+                self.assertEqual(
+                    (receipt["income"], receipt["balance"], receipt["week"][0]),
+                    (0, 13493, 7477),
+                )
+                # An empty cart alone does not close the historical sale.
+                self.assertFalse(verified("sell", dict(total=2016, week=7477, balance=13493), receipt))
+                frame.paste((225, 141, 34), (2300, 264, 2310, 290))
+                self.assertNotEqual(self.reader.label(frame, INCOME, "income", 1.35), "0")
+                frame.paste((217, 213, 195), INCOME)
+                self.assertIsNone(self.reader.sale_receipt(frame)["income"])
+
+    def test_saleable_artwork_alone_cannot_turn_misread_title_into_a_craft(self):
+        frame = self.frame("uncart")
+        x, y, *_ = card_rows(frame)[0]
+        self.assertEqual(self.reader.product_name(frame, x, y, "密文环饰"), "密文环饰")
+        for conflicting in ("闪锡矿", ""):
+            self.assertNotEqual(self.reader.product_name(frame, x, y, conflicting), "密文环饰")
 
     def test_staged_goods_and_independent_income_on_real_cart_frames(self):
         for name, item, amount in (
@@ -949,10 +998,7 @@ class ScreenTests(unittest.TestCase):
                         self.assertIsNone(
                             sale_value(product, ledger, cfg, False, {title})
                         )
-                        self.assertEqual(
-                            sale_value(product, ledger, cfg, False, {wrong_grade}),
-                            11044,
-                        )
+                        self.assertIsNone(sale_value(product, ledger, cfg, False, {wrong_grade}))
                 frame.paste("white", (895, 616, 956, 652))
                 self.assertEqual(self.reader.product_name(frame, 875, 600, title), "")
 

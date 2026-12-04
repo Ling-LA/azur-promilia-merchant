@@ -7,6 +7,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .sale_categories import sale_category
+
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -61,6 +63,11 @@ def miniature(image, size=(64, 32)):
 
 def difference(a, b):
     return float(np.abs(a.astype(float) - b.astype(float)).mean())
+
+
+def income_ink(patch):
+    rgb = patch.astype(np.float32, copy=False)
+    return np.maximum(0, rgb[:, :, 0] - rgb[:, :, 2] - 50)
 
 
 def white_title(image, cutoff=228):
@@ -344,6 +351,11 @@ class Reader:
         for key, value in self.refs.items():
             prefix = key.rsplit(":", 1)[0]
             self.groups.setdefault(prefix, []).append((key, value))
+        self.zero_income = next(
+            (income_ink(ref) for key, ref in self.groups.get("field:income", ())
+             if key.split(":")[-1].split("#")[0] == "0"),
+            None,
+        )
         self.digit_banks = {}
         with Image.open(ASSETS / "order_reward_up.png") as badge:
             self.reward_up_badge = np.array(badge.convert("RGB"))
@@ -499,6 +511,15 @@ class Reader:
             score, value = min(candidates)
             if score <= threshold:
                 return value
+        if group == "income" and self.zero_income is not None:
+            # A single zero is often omitted by Windows OCR at 720p. Compare
+            # the complete orange amount, including the space for earlier digits.
+            seen = income_ink(patch)
+            if (
+                np.max(seen[:, :52] - self.zero_income[:, :52]) < 20
+                and cv2.matchTemplate(seen, self.zero_income, cv2.TM_SQDIFF_NORMED).item() < 0.035
+            ):
+                return "0"
         masks = self.groups.get("mask:" + group, [])
         if masks:
             actual = ink(frame.crop(box), group)
@@ -679,6 +700,10 @@ class Reader:
             return grade + family
         if near:
             if len(near) == 1:
+                # Saleable item art must agree with the printed name. An icon
+                # alone cannot promote an unreadable stack into a sale category.
+                if sale_category(near[0]) and raw != near[0]:
+                    return ""
                 return near[0]
             if raw not in near:
                 return ""
@@ -698,6 +723,20 @@ class Reader:
             for i, row in enumerate(rows)
         )
         return numeric(values["income"]), names
+
+    def sale_receipt(self, frame):
+        scene = self.scene(frame)
+        if scene != "market":
+            return {"scene": scene}
+        weekly = week_box(frame)
+        values = self.fields(frame, {"income": ("income", INCOME, False)})
+        income = numeric(values["income"])
+        return {
+            "scene": scene,
+            "week": self.market_count(frame, weekly, "week") if weekly else None,
+            "balance": self.balance(frame),
+            "income": income if income is not None else self.market_cart_amount(frame),
+        }
 
     def market_cart_amount(self, frame):
         # The income is a tilted, right-aligned line of orange numerals. A
@@ -758,10 +797,17 @@ class Reader:
         return result
 
     def item(self, value):
-        matches = sorted((difference(value, v), name) for name, v in self.items.items())
+        distances = {name: difference(value, ref) for name, ref in self.items.items()}
+        eligible = {name for name, distance in distances.items() if distance < 17}
+        for name, ref in self.single_order_items.items():
+            distance = difference(value, ref)
+            if distance < 10:
+                eligible.add(name)
+            distances[name] = min(distances.get(name, float("inf")), distance)
+        matches = sorted((dist, name) for name, dist in distances.items())
         if (
             matches
-            and matches[0][0] < 17
+            and matches[0][1] in eligible
             and (len(matches) == 1 or matches[1][0] - matches[0][0] > 3)
         ):
             return matches[0][1]
@@ -1063,16 +1109,10 @@ class Reader:
                 if single and not needs[0]["item"]:
                     item = single_item_title(name)
                     if item and (
-                        (
-                            item in self.single_order_items
-                            and difference(sig, self.single_order_items[item]) < 10
-                        )
-                        or (
-                            item not in self.items
-                            and any(
-                                k.split(":")[1].split("#")[0] == item
-                                for k, _ in self.groups.get("icon", [])
-                            )
+                        item not in self.items and item not in self.single_order_items
+                        and any(
+                            k.split(":")[1].split("#")[0] == item
+                            for k, _ in self.groups.get("icon", [])
                         )
                     ):
                         needs[0]["item"] = item

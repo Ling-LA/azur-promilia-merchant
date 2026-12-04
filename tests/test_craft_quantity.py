@@ -1,10 +1,14 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 from merchant.facility import Facility, Unavailable
 from merchant.ocr import OCR
+from merchant.store import Ledger
 from merchant.vision import ROOT, Reader
 
 
@@ -26,6 +30,70 @@ class CraftQuantityTests(unittest.TestCase):
                     facility.batch_units(source.resize(size).resize(source.size)), 3
                 )
         self.assertIsNone(facility.batch_units(Image.new("RGB", source.size, "white")))
+
+    def test_workshop_landscape_title_includes_final_glyph(self):
+        fac = Facility(Mock(), self.reader, Mock())
+        frame = Image.new("RGB", (2560, 1440), "white")
+        with Image.open(ROOT / "tests/fixtures/workshop-landscape-title.png") as crop:
+            frame.paste(crop, (1640, 255))
+        for width in (2560, 1920, 1280, 960):
+            with self.subTest(width=width):
+                actual = frame.resize((width, width * 9 // 16)).resize(frame.size)
+                self.assertEqual(fac.product(actual)[:2], ("拼色皮革风景画", 0))
+
+    def test_busy_softwood_queue_reads_two_minutes_five_seconds(self):
+        fac = Facility(None, self.reader, None)
+        frame = Image.new("RGB", (2560, 1440), "white")
+        with Image.open(ROOT / "tests/fixtures/workshop-queue-125.webp") as crop:
+            frame.paste(crop, (245, 714))
+        self.assertIsNone(fac.ready(frame))
+        self.assertTrue(fac.active(frame))
+        self.assertEqual(fac.queue_seconds(frame), 125)
+        frame.paste("white", (425, 800, 568, 840))
+        self.assertIsNone(fac.queue_seconds(frame))
+
+    def test_second_slot_requires_new_target_icon_and_preserves_existing_stack(self):
+        fac = Facility(Mock(), self.reader, None)
+        frame = Image.new("RGB", (2560, 1440), "white")
+        with Image.open(ROOT / "tests/fixtures/workshop-queue-125.webp") as crop:
+            frame.paste(crop, (245, 714))
+        item = "森镜木鼓"
+        before = fac.order_slots(frame, item)
+        self.assertEqual(before, (("occupied", "软木板"),) + (("empty", None),) * 3)
+        fac.scene = Mock(return_value="production")
+        fac.product = Mock(return_value=(item, 0, 29))
+        self.assertFalse(fac.new_queue_slot(frame, before, 1, item, 29))
+        with Image.open(ROOT / "tests/fixtures/workshop-queue-drum.webp") as other:
+            frame.paste(other, (249, 845))
+        self.assertEqual(fac.order_slots(frame, item)[1], ("occupied", item))
+        self.assertTrue(fac.new_queue_slot(frame, before, 1, item, 29))
+        with patch.object(fac, "values", return_value={0: "2/9", 1: "2/9"}):
+            self.assertFalse(fac.new_queue_slot(frame, before, 1, item, 29))
+        with TemporaryDirectory() as directory:
+            ledger = Ledger(Path(directory))
+            metadata = dict(item=item, batches=29, stock_before=0, order_card="木鼓订单",
+                            queue_slot=1, prior_queue=before)
+            ledger.begin("craft", metadata)
+            ledger.db.close()
+            ledger = Ledger(Path(directory))
+            try:
+                fac.ledger = ledger
+                fac.queue_icons.ledger = ledger
+                del fac.queue_icons.refs[item]
+                fac.game.frame.return_value = frame
+                pending = ledger.pending()
+                with patch.object(fac, "values", return_value={0: "10/29", 1: "10/29"}):
+                    payload = json.loads(pending["payload"])
+                    self.assertFalse(fac.recover_queued_craft(pending["id"], payload, "2000-01-01"))
+                    self.assertTrue(fac.recover_queued_craft(pending["id"], payload, pending["day"]))
+                self.assertIsNone(ledger.pending())
+                self.assertEqual(ledger.count("craft"), 1)
+                self.assertIn(item, dict(ledger.workshop_icons()))
+                fac.game.click.assert_not_called()
+            finally:
+                ledger.db.close()
+        frame.paste("black", (312, 780, 356, 820))
+        self.assertFalse(fac.new_queue_slot(frame, before, 1, item, 29))
 
     def test_multi_digit_selection_requires_the_entire_centred_number(self):
         facility = Facility(Mock(), self.reader, Mock())

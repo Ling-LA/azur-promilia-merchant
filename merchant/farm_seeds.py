@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import os
+from pathlib import Path
 import time
 
 import cv2
@@ -9,7 +11,7 @@ import numpy as np
 
 from . import task_events
 from .navigation import SceneUnavailable
-from .vision import ASSETS
+from .vision import ASSETS, ROOT
 
 
 @lru_cache(maxsize=1)
@@ -71,7 +73,7 @@ def matching_slots(frame, empty, portrait):
             continue
         x, y = slot_center(i)
         area = np.asarray(frame.crop((x - 8, y - 12, x + 62, y + 54)).convert("RGB"))
-        for scale in (0.82, 0.88, 0.94):
+        for scale in (0.82, 0.88, 0.91, 0.94):
             ref = cv2.resize(
                 portrait, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA
             )
@@ -171,13 +173,20 @@ def card_backs_visible(frame, left, right):
     return (pale.mean(0) > 0.8).sum() > 60
 
 
+def card_corner_tones(frame, x):
+    # A held card is translucent. Scenery can remain bright behind one corner.
+    return tuple(
+        np.median(np.asarray(frame.crop((x + dx, 1214, x + dx + 20, 1220)).convert("L")))
+        for dx in (-63, 43)
+    )
+
+
 def held_stack_visible(frame, x):
     # Held cards keep the light quantity digits and their dark rectangular
     # footer, but both the card and footer become translucent.
-    bg = np.asarray(frame.crop((x - 62, 1213, x - 43, 1223)).convert("L"))
     footer = np.asarray(frame.crop((x - 64, 1348, x + 65, 1365)).convert("L"))
     return (
-        140 < np.median(bg) < 195
+        any(140 < tone < 195 for tone in card_corner_tones(frame, x))
         and 100 < np.median(footer) < 167
         and np.percentile(footer, 99) - np.median(footer) > 35
     )
@@ -192,14 +201,14 @@ def same_page(a, b):
 def stack_selected(before, after, x):
     # The game dims the selected card background and lightens its quantity bar.
     # The stack follows the cursor until an empty silo is clicked.
-    def tone(frame, y):
+    def footer_tone(frame):
         return np.median(
-            np.asarray(frame.crop((x - 63, y, x - 43, y + 6)).convert("L"))
+            np.asarray(frame.crop((x - 63, 1352, x - 43, 1358)).convert("L"))
         )
 
-    return (
-        tone(before, 1214) - tone(after, 1214) > 27
-        and tone(after, 1352) - tone(before, 1352) > 25
+    return footer_tone(after) - footer_tone(before) > 25 and any(
+        old - new > 27
+        for old, new in zip(card_corner_tones(before, x), card_corner_tones(after, x))
     )
 
 
@@ -213,6 +222,20 @@ class FarmSeeds:
         if not warehouse_open(frame):
             raise SceneUnavailable("种子仓库已关闭或画面未就绪")
         return frame
+
+    def selected_slots(self, before, x):
+        for attempt in range(7):
+            if attempt:
+                self.game.sleep(0.2)
+            selected = self.frame()
+            if stack_selected(before, selected, x):
+                return slots(selected)
+        path = ROOT / "data" / "last_seed_selection.png"
+        try:
+            selected.save(path)
+        except OSError:
+            pass
+        raise SceneUnavailable("背包种子拖动后未显示选中状态，已暂停补种")
 
     def settled_page(self):
         previous = None
@@ -343,6 +366,7 @@ class FarmSeeds:
                 choice, direction = self.next_stack(page, direction, highest)
                 if choice is None:
                     reason = "背包种子已用完"
+                    empty = slots(self.frame())
                     break
                 best = highest = choice.stars
                 frame = self.frame()
@@ -362,15 +386,16 @@ class FarmSeeds:
                 # Hovering a carried stack over an occupied silo previews a
                 # reorder. Read the real slots with the pointer off the grid.
                 self.game.drag((choice.x, 1275), (1830, 991), hold=0.55)
-                selected = self.frame()
-                current_empty = slots(selected)
-                if not current_empty or not stack_selected(frame, selected, choice.x):
-                    raise SceneUnavailable("选中种子后未能核对种子和空位，已暂停补种")
+                current_empty = self.selected_slots(frame, choice.x)
+                if not current_empty:
+                    empty = current_empty
+                    break
                 target = current_empty[0]
                 task_events.step("补填种子", f"将 {best} 星种子放入第 {target + 1} 格")
                 self.nav.click(*slot_center(target))
                 self.game.move(1830, 991)
                 deadline = time.monotonic() + 5
+                result = None
                 while time.monotonic() < deadline:
                     self.game.sleep(0.23)
                     result = self.frame()
@@ -387,7 +412,17 @@ class FarmSeeds:
                         ):
                             break
                 else:
-                    raise SceneUnavailable(f"第 {target + 1} 格未确认入仓，已暂停补种")
+                    stop_file = os.environ.get("MERCHANT_STOP_FILE")
+                    folder = Path(stop_file).parent if stop_file else ROOT / "data"
+                    detail = f"第 {target + 1} 格未确认入仓，已暂停补种"
+                    try:
+                        frame.save(folder / "seed-deposit-before.png")
+                        if result is not None:
+                            result.save(folder / "seed-deposit-after.png")
+                            detail += f"，入仓前后画面已保存到 {folder}"
+                    except OSError:
+                        pass
+                    raise SceneUnavailable(detail)
                 added.append(best)
                 task_events.step(
                     "种子已入仓", f"第 {target + 1} 格，{best} 星", state="成功"

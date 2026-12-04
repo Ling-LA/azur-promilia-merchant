@@ -50,6 +50,7 @@ class FieldStockTarget(unittest.TestCase):
     def test_confirmed_existing_stock_skips_tracking_travel_receipt_and_first_pick(
         self,
     ):
+        self.runner.cfg.update(gather_nodes=100, gather_targets="月麻")
         self.stock = 65
         self.assertEqual(
             self.supply(10, 60),
@@ -63,6 +64,7 @@ class FieldStockTarget(unittest.TestCase):
         self.sprite.assert_not_called()
 
     def test_increased_stock_caps_actual_inputs_and_persists_absolute_target(self):
+        self.runner.cfg.update(gather_nodes=1, gather_targets="软木")
         self.stock = 58
         result = self.supply(10, 60)
         self.assertEqual(
@@ -191,5 +193,5 @@ class FieldStockTarget(unittest.TestCase):
         result = self.supply(10, 60)
         self.assertEqual((result["after"], result["points"]), (60, 0))
         self.assertEqual(self.field.g.hold.call_count, 1)
-        self.field.combat.retreat.assert_called_once()
+        self.field.combat.resolve.assert_called_once()
         self.field.db.begin.assert_called_once()

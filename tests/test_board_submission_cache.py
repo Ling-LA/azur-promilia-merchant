@@ -181,6 +181,7 @@ class OrderCacheReplayTests(unittest.TestCase):
         ledger.refresh_remaining.return_value = 2
         ledger.today_prices.return_value = {}
         ledger.unavailable_order_sources.return_value = []
+        ledger.workshop_order_cards.return_value = set()
         ledger.last_order_refresh.return_value = None
         runner = Runner(Mock(), Mock(), ledger, cfg, log=Mock())
         requirements = [
@@ -595,6 +596,7 @@ class OrderCacheReplayTests(unittest.TestCase):
         ledger.refresh_remaining.return_value = 2
         ledger.today_prices.return_value = {}
         ledger.unavailable_order_sources.return_value = []
+        ledger.workshop_order_cards.return_value = set()
         ledger.last_order_refresh.return_value = None
         runner = Runner(
             Mock(), Mock(), ledger, dict(policy(), auto_refresh=False), log=Mock()

@@ -2,19 +2,25 @@
 
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from math import hypot
+from weakref import WeakKeyDictionary
 
 import cv2
 import numpy as np
 
-from .nearby import MapResource, _resource_pin, map_player, nearby_resources
+from .nearby import MapResource, _resource_pin, map_player, nearby_resources, player_arrow
 from .map_active_pin import active_pin_candidates
+from .mounted_dash import MAX_DASHES_PER_POINT
 from .map_overlap import overlap_rows
 from .waypoint import adventure_map
 
 TRIAL_MAX_METRES = 80
 NEAR_TARGET_METRES = 150
+# At the default map scale a recorded dash displaced the player by 81 px.
+# The same two terrain nodes were 830, 773, 716 and 658 px apart at these stops.
+MOUNTED_DASH_PIXELS = {1279: 81, 1257: 75, 1235: 70, 1213: 64}
 
 
 def zoom_knob(frame):
@@ -29,15 +35,26 @@ def zoom_knob(frame):
         for v in np.split(columns, np.where(np.diff(columns) > 1)[0] + 1)
         if len(v) >= 3
     ]
-    return (
-        int(np.median(runs[0])) + 1040 if len(runs) == 1 and len(runs[0]) <= 7 else None
-    )
+    narrow = [run for run in runs if len(run) <= 7]
+    if len(narrow) != 1:
+        return None
+    x = int(np.median(narrow[0]))
+    if len(runs) > 1:
+        # A map pin can cover part of the track. Verify the diamond's bright
+        # horizontal arms and the four dark notches above and below them.
+        if x < 9 or x + 9 >= band.shape[1]:
+            return None
+        sides = band[:, [x - 9, x + 9]]
+        if sides[9].min() < 155 or sides[[3, 15]].max() > 125:
+            return None
+    return 1040 + x
 
 
 class MapTerrain:
     """Static map landmarks used to move a pin between panned or zoomed views."""
 
     def __init__(self, frame):
+        self._transforms = WeakKeyDictionary()
         self.zoom = zoom_knob(frame)
         # Sample fixed terrain colours away from the clicked pin, banner and
         # detail panel. Large homogeneous land/water regions can disambiguate
@@ -87,6 +104,17 @@ class MapTerrain:
         return np.linalg.norm(gap) >= 50 and (gap > 18).sum() >= 2
 
     def locate(self, xy, view):
+        if view not in self._transforms:
+            self._transforms[view] = self._align(view)
+        affine = self._transforms[view]
+        if affine is None:
+            return None
+        x, y = affine @ (xy[0], xy[1], 1)
+        # Map geography scales, while the visible pin and its stem keep a
+        # constant screen size. Exclude the full possible stem offset.
+        return x, y, 42 + 65 * abs(1 - affine[0, 0])
+
+    def _align(self, view):
         if self.descriptors is None or view.descriptors is None or len(view.xy) < 2:
             return None
         pairs = cv2.BFMatcher().knnMatch(self.descriptors, view.descriptors, k=2)
@@ -111,10 +139,7 @@ class MapTerrain:
             or abs(affine[1, 0]) > 0.025 * scale
         ):
             return None
-        x, y = affine @ (xy[0], xy[1], 1)
-        # Map geography scales, while the visible pin and its stem keep a
-        # constant screen size. Exclude the full possible stem offset.
-        return x, y, 42 + 65 * abs(1 - scale)
+        return affine
 
 
 @dataclass
@@ -163,6 +188,7 @@ class PointHistory:
         self.pending = None
         self.scan_offset = 0
         self.unreadable_terrain = []
+        self.unreadable_groups = []
 
     def relocated(self, name):
         # A verified arrival identifies the local map view. Neighbouring
@@ -170,6 +196,7 @@ class PointHistory:
         self.station = name
         self.pending = None
         self.unreadable_terrain.clear()
+        self.unreadable_groups.clear()
         self.scan_offset = 0
         self.inspected = False
         self.active_seen = False
@@ -190,6 +217,7 @@ class PointHistory:
                 entry.recheck = True
 
     def tracking_restarted(self):
+        self.unreadable_groups.clear()
         self.pending = None
         self.scan_offset = 0
         self.active_failed = None
@@ -210,8 +238,11 @@ class PointHistory:
         self.reset_hostile_trials()
 
     def verified_gather(self):
+        self.unreadable_groups.clear()
         for entry in self.unlocated:
-            if entry.hostile:
+            if entry.hostile or (
+                self.current is not None and self.matches_any(entry.others, *self.current)
+            ):
                 entry.verified_batches += 1
 
     def reset_hostile_trials(self):
@@ -267,6 +298,12 @@ class PointHistory:
 
     def mark_failed(self, reason="地形受阻"):
         self.pending = None
+        # A previous unlocated terrain failure restricted us to the pins that
+        # happened to be inspected on that visit. Once a different, identified
+        # pin yielded inventory, that old shortlist cannot describe a new wall.
+        self.unlocated = [
+            entry for entry in self.unlocated if entry.hostile or not entry.verified_batches
+        ]
         if reason == "遇敌":
             self.reset_hostile_trials()
         if self.current is None and self.active_failed is not None:
@@ -291,6 +328,7 @@ class PointHistory:
     def mark_handoff(self):
         self.pending = None
         self.unreadable_terrain.clear()
+        self.unreadable_groups.clear()
         self.scan_offset = 0
         self.current = None
         self.interrupted = None
@@ -319,6 +357,34 @@ class PointHistory:
             anchor
             and self.matches_any([site for site, _ in self.unreadable_terrain], *anchor)
         )
+
+    def unreadable_at_player(self, view, player, point):
+        # A pan moves the player and pins together. A different physical
+        # viewpoint, zoom or gathered node is a reason to inspect again.
+        if view.zoom is None:
+            return False
+        return any(
+            terrain.zoom == view.zoom
+            and self.matches_any([(terrain, previous_player)], view, player)
+            and self.matches_any(((terrain, xy) for xy in points), view, point)
+            for terrain, previous_player, points in self.unreadable_groups
+        )
+
+    def remember_unreadable(self, view, player, point):
+        if view.zoom is None:
+            return
+        for terrain, previous_player, points in self.unreadable_groups:
+            if terrain.zoom == view.zoom and self.matches_any(
+                [(terrain, previous_player)], view, player
+            ):
+                projected = view.locate(point, terrain)
+                if projected is not None:
+                    points.append(projected[:2])
+                    return
+        self.unreadable_groups.append((view, player, [point]))
+        # Keep every unreadable pin at the current position, bounded across
+        # earlier independent viewpoints if the player moved without gathering.
+        del self.unreadable_groups[:-6]
 
     def defer_terrain(self, pending):
         if not self.terrain_deferred(pending.anchor):
@@ -357,15 +423,8 @@ class PointHistory:
                 self.unlocated.remove(entry)
                 self.rechecking = True
                 continue
-            locations = [
-                original.locate(pos, terrain) for original, pos in entry.others
-            ]
             proven = {
-                (x, y)
-                for x, y in visible
-                if any(
-                    p is not None and hypot(x - p[0], y - p[1]) <= 8 for p in locations
-                )
+                point for point in visible if self.matches_any(entry.others, terrain, point)
             }
             if proven:
                 entry.recheck = False
@@ -413,10 +472,21 @@ def selected_pin(frame, x, y):
 def tracked_banner(nav, frame, item):
     labels = nav.r.ocr.fields(frame, {"item": ((1010, 185, 1392, 242), False)})
     value = labels.get("item") if isinstance(labels, dict) else None
-    return bool(
+    if (
         isinstance(value, str)
-        and re.fullmatch(re.escape(item) + r"追踪中[^\w\u3400-\u9fff]*", value.strip())
+        and re.fullmatch(re.escape(item) + r"追踪中[^\w\u3400-\u9fff]*", "".join(value.split()))
+    ):
+        return True
+    # UI ornaments sit on both ends of this banner. Read just the centred
+    # title, including a split item name and tracking status in reading order.
+    words = nav.labels(frame, (1128, 181, 1323, 241))
+    if not isinstance(words, Iterable):
+        return False
+    title = "".join(
+        re.sub(r"[^\u3400-\u9fff·]", "", word)
+        for word, _ in sorted(words, key=lambda entry: entry[1][0])
     )
+    return title == item + "追踪中"
 
 
 def large_pointer(frame, x, y):
@@ -485,6 +555,19 @@ class MapChoice:
     require_centre: bool = False
 
 
+def map_resource_points(field, sprite, frame):
+    points = nearby_resources(frame, sprite)
+    # Map controls and the player arrow can appear before the resource layer.
+    # Give it time to populate without clicking or reopening the map.
+    for delay in (0.28, 0.52):
+        if points or map_player(frame) is None:
+            break
+        field.g.sleep(delay)
+        frame = field.nav.go("map")
+        points = nearby_resources(frame, sprite)
+    return frame, points
+
+
 def remember_tracked(field, item, sprite, history):
     """The enlarged tracking badge can be pinned to a screen edge. Read its map destination."""
     nav = field.nav
@@ -493,19 +576,23 @@ def remember_tracked(field, item, sprite, history):
     actions = []
     frame = None
     visited = []
+    surveyed = []
     for index in range(7 if history.hostile else 4):
         highlighted = []
         if frame is None:
             frame = nav.go("map")
+        if not banner_confirmed and tracked_banner(nav, frame, item):
+            banner_confirmed = history.active_seen = True
+            for previous in surveyed:
+                history.proved_other(*previous)
+            surveyed.clear()
         if index == 0:
-            banner_confirmed = tracked_banner(nav, frame, item)
-            history.active_seen = banner_confirmed
             # Ordinary icons were 30–38px in the map capture, the active portrait 66px.
             hits = sprite.matches(frame, (20, 26, 2540, 1420), (58, 66, 72), 4)
             hits = [hit for hit in hits if large_pointer(frame, hit[1], hit[2])]
             point = MapResource(hits[0][1], hits[0][2], 0) if len(hits) == 1 else None
         else:
-            points = nearby_resources(frame, sprite)
+            frame, points = map_resource_points(field, sprite, frame)
             if index == 1 and banner_confirmed:
                 highlighted = active_pin_candidates(frame, sprite)
                 points = highlighted + points
@@ -573,9 +660,12 @@ def remember_tracked(field, item, sprite, history):
                     history.located_failure(*anchor)
                     nav.go("world")
                     return True
-            elif anchor and banner_confirmed:
-                history.proved_other(*anchor)
-        if not group.dismissed_panel:
+            elif anchor:
+                if banner_confirmed:
+                    history.proved_other(*anchor)
+                else:
+                    surveyed.append(anchor)
+        if not group.dismissed_panel and getattr(field.g, "uses_background_touch", False) is not True:
             nav.go("world")
         frame = None
     nav.go("world")
@@ -653,7 +743,9 @@ def pin_action(field, item, sprite, point, *, choice=None):
     centred = None
     last_detail = None
     pointer = choice is not None and choice.pointer_source is not None
-    for _ in range(8 if pointer else 6):
+    remaining = 8 if pointer else 6
+    while remaining:
+        remaining -= 1
         frame, scene = nav.wait(
             {
                 "map",
@@ -665,8 +757,7 @@ def pin_action(field, item, sprite, point, *, choice=None):
             }
         )
         if scene in {"map_pin_editor", "map_place_details"}:
-            nav.press("ESC")
-            nav.wait({"map", "map_overlap"})
+            nav.dismiss_pin_selection(scene)
             if choice is not None:
                 choice.dismissed_panel = True
             return None
@@ -696,6 +787,10 @@ def pin_action(field, item, sprite, point, *, choice=None):
                         game.sleep(0.16)
                         continue
                     choice.anchor = anchor
+                elif details[1] == "追踪" and resource_details(nav, game.frame()) != details:
+                    # The footer may still show the preceding row during a pan.
+                    game.sleep(0.16)
+                    continue
                 return details[1]
             if details and details[0] != item:
                 # Other places can have the same tracking footer as a resource.
@@ -730,11 +825,20 @@ def pin_action(field, item, sprite, point, *, choice=None):
             if row:
                 nav.click(*row)
                 row_chosen = True
+                # Opening the menu and panning to a row's selected pin are
+                # separate transitions. Allow two stable detail observations
+                # even when the menu first appeared at the end of its wait.
+                remaining = 6
             else:
                 unreadable += 1
                 if unreadable >= 2:
                     break
         game.sleep(0.22)
+    if row_chosen and choice is not None and choice.stacked:
+        field.log(
+            f"{item} 叠点第 {choice.row_index + 1} 行已点选，尚未核实名称、追踪状态和选中位置，最后画面 {scene}。",
+            flush=True,
+        )
     if scene == "map_overlap":
         nav.press("ESC")
         nav.wait({"map", "world"})
@@ -776,6 +880,15 @@ def pin_details(field, item, sprite, point, frame, *, choice=None):
     for index in range(1, first.row_count):
         reopened = field.nav.go("map")
         current = relocate_menu_pin(*origin, reopened, sprite)
+        # The terrain and controls can reappear before this group's icons.
+        # Register each fresh view against the original overview; never reuse
+        # screen coordinates from the last menu or its centred detail.
+        for delay in (0.28, 0.52):
+            if current is not None:
+                break
+            field.g.sleep(delay)
+            reopened = field.nav.go("map")
+            current = relocate_menu_pin(*origin, reopened, sprite)
         if current is None:
             field.log(
                 f"{item} 详情回中后未重新定位到原叠点 {origin[1]}，余下同名行无法核实。",
@@ -867,7 +980,10 @@ def choose_nearer(field, item, sprite, old_metres):
         nav.click(2232, 1335)
         game.sleep(0.5)
     nav.go("world")
-    if action not in {"追踪", "取消追踪"}:
+    if action == "取消追踪":
+        field.log(f"地图确认当前点已在追踪 {item}，保留原点。", flush=True)
+        return False
+    if action != "追踪":
         field.log(f"未核对到 {item} 的具体点位，沿用当前追踪。", flush=True)
         return False
     new_metres = field.stationary_distance(sprite)
@@ -897,6 +1013,20 @@ def separated_target(
     if strict:
         return bearing >= 180 or shorter >= 25 or (bearing >= 80 and shorter >= 12)
     return bearing >= 100 or shorter >= 15
+
+
+def confirmed_farther_marker(field, sprite, old, current, *, earlier=None):
+    """Check a farther HUD distance after verifying the exact active terrain pin."""
+    if (
+        old is None or old.metres is None or current is None or current.metres is None
+        or not old.metres + 15 <= current.metres <= NEAR_TARGET_METRES
+    ):
+        return False
+    if earlier and earlier.metres is not None and abs(earlier.metres - current.metres) <= 3:
+        return True
+    confirmation = field.stationary_marker(sprite)
+    return bool(confirmation and confirmation.metres is not None
+                and abs(confirmation.metres - current.metres) <= 3)
 
 
 def terrain_fallback_allowed(history, anchor):
@@ -1133,13 +1263,19 @@ def confirm_pending_selection(
     ):
         unmeasured.append(pending)
         return False
-    if not separated_target(
+    changed = separated_target(
         pending.old_marker,
         new,
         pending.strict,
         pending.leaving_interaction,
         max_metres=TRIAL_MAX_METRES if pending.trial else NEAR_TARGET_METRES,
+    )
+    if (
+        not changed and distant is not None and pending.overview and not pending.trial
+        and terrain_fallback_allowed(history, anchor)
     ):
+        changed = confirmed_farther_marker(field, sprite, pending.old_marker, new)
+    if not changed:
         if (
             distant is not None
             and not pending.trial
@@ -1167,8 +1303,40 @@ def confirm_pending_selection(
     return True
 
 
+def mounted_pin_order(frame, points):
+    """Promote nearby pins on the current flight heading without discarding other candidates."""
+    if len(points) < 2:
+        return points
+    zoom = zoom_knob(frame)
+    step = next((px for knob, px in MOUNTED_DASH_PIXELS.items()
+                 if zoom is not None and abs(zoom - knob) <= 2), None)
+    if step is None:
+        return points
+    arrow = player_arrow(frame)
+    if arrow is None:
+        return points
+    (x, y), (ux, uy) = arrow
+
+    def corridor(point):
+        # The map pin's geographic tip sits below the item portrait centre.
+        dx, dy = point.x - x, point.y + 28 - y
+        along = dx * ux + dy * uy
+        lateral = abs(dx * uy - dy * ux)
+        if 0 < along <= MAX_DASHES_PER_POINT * step:
+            # One or two pin radii of lateral uncertainty. Preserve the incoming
+            # distance order for comparable pins and for every unpromoted pin.
+            if lateral <= 20:
+                return 0
+            if lateral <= 40:
+                return 1
+        return 2
+
+    return sorted(points, key=corridor)
+
+
 def choose_alternative(
-    field, item, sprite, *, history=None, reason="遇敌", leaving_interaction=False
+    field, item, sprite, *, history=None, reason="遇敌", leaving_interaction=False,
+    check_mounted_heading=False,
 ):
     """Select a verified nearby replacement before resuming movement."""
     old = field.stationary_marker(sprite, require_distance=False)
@@ -1188,6 +1356,7 @@ def choose_alternative(
             f"{item} 原世界标记未读清，按已记录的受阻点地形查其他地图点，重新核对实际追踪状态。",
             flush=True,
         )
+    mounted = check_mounted_heading and field.flying(field.g.frame())
     if history is not None and history.needs_identity and not history.inspected:
         remember_tracked(field, item, sprite, history)
     unlocated_active = history is not None and history.needs_identity
@@ -1199,6 +1368,7 @@ def choose_alternative(
         )
         return False
     seen = []
+    requested_details = []
     distant = [] if reason == "地形受阻" and history is not None else None
     unmeasured = [] if distant is not None else None
     saw_named = False
@@ -1215,7 +1385,15 @@ def choose_alternative(
                 continue
             stopped = "地图玩家箭头未能唯一定位"
             break
-        points = nearby_resources(frame, sprite)
+        settled, points = map_resource_points(field, sprite, frame)
+        if settled is not frame:
+            frame = settled
+            player = map_player(frame)
+            if player is None:
+                stopped = "资源图层刷新后玩家箭头未能唯一定位"
+                break
+        if mounted:
+            points = mounted_pin_order(frame, points)
         count = len(points)
         inspection_only = set()
         centre_probes = set()
@@ -1306,6 +1484,11 @@ def choose_alternative(
                         else:
                             inspection_only.add(prior)
                         points.insert(0, prior)
+            if history.unreadable_groups:
+                points = [
+                    p for p in points
+                    if not history.unreadable_at_player(terrain, player, (p.x, p.y))
+                ]
             if not points and count:
                 stopped = (
                     f"{count} 个同名图标均在失败区或尚无异点凭据，旧地图已对齐 "
@@ -1334,11 +1517,15 @@ def choose_alternative(
         seen.append((point.x - player[0], point.y - player[1]))
         group = MapChoice(require_centre=point in centre_probes)
         trial = False
+        group_named = False
+        rows_checked = 0
         for action, choice in pin_details(
             field, item, sprite, point, frame, choice=group
         ):
             anchor = choice.anchor
-            saw_named |= action in {"取消追踪", "追踪"}
+            rows_checked += 1
+            group_named |= action in {"取消追踪", "追踪"}
+            saw_named |= group_named
             if history is not None and not choice.stacked and not group.require_centre:
                 anchor = terrain, (point.x, point.y)
             if distant is not None and history.terrain_deferred(anchor):
@@ -1376,6 +1563,10 @@ def choose_alternative(
                 )
                 continue
             if point in inspection_only and not choice.stacked:
+                field.log(
+                    f"{item} ({point.x},{point.y}) 是同名图标，位置仍与旧点冲突，未点击追踪。",
+                    flush=True,
+                )
                 continue
             if (choice.stacked or group.require_centre) and history is not None:
                 if not permitted_detail(history, anchor, active_confirmed):
@@ -1394,6 +1585,9 @@ def choose_alternative(
                             flush=True,
                         )
                         continue
+            if anchor and PointHistory.matches_any(requested_details, *anchor):
+                field.log(f"{item} 此行与本轮已请求的点位相同，保留现有追踪。", flush=True)
+                continue
             if unlocated_active:
                 if anchor:
                     history.proved_other(*anchor)
@@ -1410,6 +1604,9 @@ def choose_alternative(
                         flush=True,
                     )
             nav.click(2232, 1335)
+            if anchor:
+                requested_details.append(anchor)
+            field.log(f"{item} 已点击地图点 ({point.x},{point.y}) 详情中的「追踪」，正在核对。", flush=True)
             if history is not None and anchor:
                 history.pending = PendingSelection(
                     anchor,
@@ -1457,6 +1654,27 @@ def choose_alternative(
                     flush=True,
                 )
                 return True
+            pending = history.pending if history is not None else None
+            if (
+                pending and pending.overview and not trial
+                and old is not None and new.metres <= NEAR_TARGET_METRES
+            ):
+                # An unchanged HUD can be a missed click. Reopen the exact pin.
+                # tracked_terrain_site retries once only if it still says 追踪.
+                site = tracked_terrain_site(field, item, sprite, history, pending)
+                checked = field.stationary_marker(sprite) if site else None
+                changed = separated_target(
+                    old, checked, require_separation, leaving_interaction
+                ) or confirmed_farther_marker(field, sprite, old, checked, earlier=new)
+                if changed:
+                    history.current, history.pending = site, None
+                    history.scan_offset = 0
+                    history.rechecking = False
+                    field.log(
+                        f"{item} 已复核所选点详情「取消追踪」，原地距离 {old.metres} → {checked.metres} 米。",
+                        flush=True,
+                    )
+                    return True
             if trial:
                 field.log(
                     f"{item} 本次试选的世界标记为 {new.metres} 米，未满足近点距离和分离条件，保留敌点记录。",
@@ -1486,7 +1704,13 @@ def choose_alternative(
                 )
                 continue
             stopped = f"近点位置未证实改变（原 {getattr(old, 'metres', None)} 米，新 {new.metres} 米）"
-        if not group.dismissed_panel:
+        if history is not None and not group_named and (
+            not group.stacked or rows_checked == group.row_count
+        ):
+            history.remember_unreadable(terrain, player, (point.x, point.y))
+        # The next pass requests the map and can close a detail panel itself.
+        # Do not close the entire map and reopen it between read-only inspections.
+        if not group.dismissed_panel and getattr(field.g, "uses_background_touch", False) is not True:
             nav.go("world")
     if history is not None and len(seen) >= 6:
         history.scan_offset += len(seen)

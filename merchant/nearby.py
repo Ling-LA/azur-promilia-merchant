@@ -14,8 +14,8 @@ class MapResource:
     distance_px: float
 
 
-def map_player(frame, *, edge_pointer=False):
-    """Return a unique player position, or its offscreen pointer when requested."""
+def player_arrow(frame, *, edge_pointer=False):
+    """Return the unique map arrow's position and its normalized forward direction."""
     rgb = np.asarray(frame.convert("RGB"))
     r, g, b = rgb.astype(np.int16).transpose(2, 0, 1)
     gold = np.uint8((r > 212) & (g > 151) & (g - b > 63) & (r - b > 96) & (r - g > 8))
@@ -55,11 +55,15 @@ def map_player(frame, *, edge_pointer=False):
                 continue
             # The filled triangle's centroid is roughly two pixels forward
             # of the player's position at the centre of the pulse.
-            found.append((round(cx + 0.14 * (hx - 26)), round(cy + 0.14 * (hy - 26))))
+            position = (round(cx + 0.14 * (hx - 26)), round(cy + 0.14 * (hy - 26)))
+            dx, dy = cx - (px + hx - 26), cy - (py + hy - 26)
+            length = hypot(dx, dy)
+            found.append((position, (dx / length, dy / length)))
             break
     if len(found) != 1:
         return None
-    x, y = found[0]
+    position, direction = found[0]
+    x, y = position
     # After following an off-screen pin the original player can be kilometres
     # outside the viewport. The game pins their gold arrow to a dark medallion
     # on the 100px screen rail. Its screen coordinates cannot rank resources.
@@ -84,8 +88,14 @@ def map_player(frame, *, edge_pointer=False):
         ].mean(1)
         pointer = np.median(inner) < 145 and (outer - inner > 10).mean() >= 0.60
     if edge_pointer:
-        return (x, y) if pointer else None
-    return None if on_rail else (x, y)
+        return (position, direction) if pointer else None
+    return None if on_rail else (position, direction)
+
+
+def map_player(frame, *, edge_pointer=False):
+    """Return a unique player position, or its offscreen pointer when requested."""
+    arrow = player_arrow(frame, edge_pointer=edge_pointer)
+    return arrow[0] if arrow is not None else None
 
 
 def _resource_pin(frame, x, y):

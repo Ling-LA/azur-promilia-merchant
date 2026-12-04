@@ -1,5 +1,6 @@
+import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -7,6 +8,14 @@ from merchant.ocr import OCR, OCRUnavailable
 
 
 class OCRWorkerTests(unittest.TestCase):
+    def test_ingot_script_variants_match_across_board_and_workshop(self):
+        worker = Mock()
+        words = [["風銅錠大量供应", 1, 2, 3, 4], ["青銅錠", 5, 6, 7, 8]]
+        worker.responses.get.return_value = json.dumps({"words": words})
+        self.assertEqual(OCR._recognize(worker, "frame.png"), [
+            ["风铜锭大量供应", 1, 2, 3, 4], ["青铜锭", 5, 6, 7, 8],
+        ])
+
     def test_recovers_from_a_terminated_local_worker(self):
         worker = OCR()
         self.addCleanup(worker.close)

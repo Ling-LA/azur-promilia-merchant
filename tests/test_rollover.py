@@ -31,7 +31,7 @@ class RolloverTests(unittest.TestCase):
         self.db = Ledger(folder, reset_hour=4)
         self.addCleanup(self.db.db.close)
         self.cfg = dict(
-            policy(),
+            policy({}),
             auto_refresh=False,
             daily_sell=False,
             daily_food=False,

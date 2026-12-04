@@ -9,7 +9,7 @@ from unittest.mock import Mock, PropertyMock, patch
 from PIL import Image, ImageDraw
 
 from merchant.engine import Runner, identity, order_source_slots, verified
-from merchant.facility import FieldSource, NoUsableSource, SupplyDisabled, Unavailable
+from merchant.facility import FieldSource, NoUsableSource, SupplyDisabled, Unavailable, WorkshopQueued
 from merchant.store import GAME_ZONE, Ledger
 from merchant.strategy import policy, select_order
 from merchant.vision import Reader, ROOT
@@ -57,6 +57,60 @@ class NoSourceRefresh(unittest.TestCase):
         runner.reopen_order_view = lambda _: None
         runner.board_after_submit = lambda *_: copy.deepcopy(state)
         return runner
+
+    def test_queued_order_yields_to_other_work_then_claims_and_submits(self):
+        first = card(0, "雕花首饰盒", reward=160000)
+        second = card(1, "风铜锭", reward=25000, tier="中级")
+        state = board(first, second)
+        runner = self.runner(state)
+        runner.board_after_supply = lambda *_: copy.deepcopy(state)
+        events = []
+
+        def supply(need):
+            item = need["item"]
+            if item == "雕花首饰盒" and not events:
+                events.append(("排产", "软木板"))
+                raise WorkshopQueued("软木板", 125, started=True)
+            events.append(("补齐", item))
+            current = next(c for c in state["orders"] if c["needs"][0]["item"] == item)
+            current["needs"][0]["have"] = need["want"]
+            current["state"] = "提交订单"
+            return dict(item=item, before=0, after=need["want"], target=need["want"])
+
+        def transact(kind, payload, xy):
+            self.assertEqual(kind, "submit")
+            item = payload["card"]["needs"][0]["item"]
+            events.append(("提交", item))
+            state["orders"] = [c for c in state["orders"] if c["needs"][0]["item"] != item]
+            state["quota"] = (len(state["orders"]), 15)
+
+        runner.fulfill_need = supply
+        runner.transact = transact
+        self.assertEqual(runner.orders()["orders"], [])
+        self.assertEqual(events, [
+            ("排产", "软木板"), ("补齐", "风铜锭"), ("提交", "风铜锭"),
+            ("补齐", "雕花首饰盒"), ("提交", "雕花首饰盒"),
+        ])
+        self.assertIsNone(runner.facility.order_card)
+
+    def test_restart_keeps_queued_normal_order_until_submission_on_same_day(self):
+        pending = card(0, "皮革", reward=15000, tier="普通")
+        state = board(pending)
+        order_key = json.dumps(identity(pending), ensure_ascii=False)
+        number = self.db.begin("craft", dict(item="皮革", order_card=order_key))
+        self.db.finish(number, "verified", "已见工坊队列")
+        reopened = Ledger(self.base, self.reset)
+        self.addCleanup(reopened.db.close)
+        runner = self.runner(state, reopened)
+        runner.fulfill_need = Mock(side_effect=SupplyDisabled("尚在等待"))
+        runner.transact = Mock()
+        runner.orders()
+        runner.fulfill_need.assert_called_once()
+        runner.transact.assert_not_called()
+        self.assertFalse(reopened.workshop_order_cards("2000-01-01"))
+        finished = reopened.begin("submit", dict(order_card=order_key))
+        reopened.finish(finished, "verified", "已提交")
+        self.assertFalse(reopened.workshop_order_cards(reopened.day))
 
     def test_native_all_tiers_have_their_own_arrow_and_absence_is_detected(self):
         path = ROOT / "data/calibration/soak-four-current.png"
@@ -251,6 +305,20 @@ class NoSourceRefresh(unittest.TestCase):
                     runner.sale_reservations()
         runner.board = Mock(return_value=board())
         self.assertEqual(runner.sale_reservations(), [])
+
+    def test_reports_why_same_card_is_retained_after_a_free_refresh(self):
+        old = card(0, "皮革")
+        self.cfg["daily_refresh_limit"] = 6
+        runner = self.runner(board(old, remaining=4))
+        self.db.remember_unavailable_order_source(
+            self.db.day, json.dumps(identity(old), ensure_ascii=False), 0, old["needs"][0]
+        )
+        number = self.db.begin("refresh", dict(card=old, slot=0, remaining=5))
+        self.db.finish(number, "verified", "免费余量 5 → 4")
+        runner.transact = Mock()
+        self.assertEqual(runner.orders()["orders"], [old])
+        runner.transact.assert_not_called()
+        self.assertTrue(any("保留剩余次数" in str(c) for c in runner.log.call_args_list))
 
     def test_same_day_reopen_skips_same_source_next_day_route_or_progress_rechecks(
         self,

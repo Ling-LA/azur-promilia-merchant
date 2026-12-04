@@ -12,6 +12,7 @@ from merchant.farm_seeds import (
     matching_slots,
     priority_state,
     slots,
+    stack_selected,
     warehouse_open,
 )
 from merchant.home import Home
@@ -57,6 +58,32 @@ class FarmSeedTests(unittest.TestCase):
         with self.assertRaisesRegex(SceneUnavailable, "拿起"):
             inventory(replay(2))
 
+    def test_held_seed_over_bright_scenery_confirms_drag_and_blocks_scrolling(self):
+        with Image.open(Path(__file__).with_name("fixtures") / "seed-held-bright-background.webp") as strip:
+            after = Image.new("RGB", (2560, 1440))
+            after.paste(strip, (1040, 1200))
+        # The adjacent unselected seed has the same card background and footer.
+        before = after.copy()
+        before.paste(after.crop((1059, 1200, 1219, 1378)), (1268, 1200))
+        for width in (2560, 1920, 1280, 960):
+            with self.subTest(width=width):
+                size = (width, width * 9 // 16)
+                normal, held = (f.resize(size).resize(f.size) for f in (before, after))
+                self.assertTrue(stack_selected(normal, held, 1348))
+                self.assertFalse(stack_selected(normal, held, 1139))
+                self.assertFalse(stack_selected(held, held, 1348))
+                with self.assertRaisesRegex(SceneUnavailable, "拿起"):
+                    inventory(held)
+
+    def test_waits_for_the_carried_stack_after_drag_without_repeating_input(self):
+        seeds = FarmSeeds(Mock())
+        before = replay(0)
+        seeds.frame = Mock(side_effect=[before, before, replay(2)])
+        with patch("merchant.farm_seeds.stack_selected", side_effect=[False, False, True]):
+            self.assertEqual(seeds.selected_slots(before, 1180), tuple(range(1, 12)))
+        self.assertEqual(seeds.game.sleep.call_count, 2)
+        seeds.game.drag.assert_not_called()
+
     def test_positive_portrait_match_when_game_compacts_a_new_stack(self):
         frame = replay(0)
         card = inventory(frame)[-1]
@@ -64,6 +91,14 @@ class FarmSeedTests(unittest.TestCase):
         self.assertEqual(matching_slots(frame, slots(frame), portrait), {0})
         wrong = np.asarray(frame.crop((475 + 1, 1259, 475 + 47, 1302)))
         self.assertFalse(matching_slots(frame, slots(frame), wrong))
+
+    def test_recorded_blue_flower_is_recognized_in_its_new_slot(self):
+        frame = replay(0)
+        with Image.open(Path(__file__).with_name("fixtures") / "seed-blue-flower-deposit.webp") as atlas:
+            portrait = np.asarray(atlas.crop((0, 0, 46, 43)).convert("RGB"))
+            frame.paste(atlas.crop((46, 0, 116, 66)), (749, 804))
+        empty = set(range(12)) - {0, 6}
+        self.assertEqual(matching_slots(frame, empty, portrait), {6})
 
     def test_search_visits_other_pages_before_using_a_lower_tier(self):
         seeds = FarmSeeds(Mock())
@@ -103,7 +138,10 @@ class FarmSeedTests(unittest.TestCase):
         seeds.frame = Mock(return_value=replay(0))
         seeds.readable_page = Mock(return_value=[])
         with patch("merchant.farm_seeds.priority_state", side_effect=[False, True]):
-            self.assertEqual(seeds.fill()["状态"], "背包种子已用完")
+            with patch("merchant.farm_seeds.slots", side_effect=[(8, 9), (7, 8, 9)]):
+                result = seeds.fill()
+        self.assertEqual(result["状态"], "背包种子已用完")
+        self.assertEqual(result["剩余空位"], 3)
         nav.click.assert_called_once_with(2103, 1043)
         nav.g.drag.assert_not_called()
 

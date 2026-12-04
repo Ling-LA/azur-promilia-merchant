@@ -79,6 +79,7 @@ class FieldAvailability(unittest.TestCase):
                 isinstance(error.exception, NoAlternativeWaypoint), not candidates
             )
             self.assertEqual(nav.g.scroll.call_count, 3)
+            self.assertEqual(nav.go.call_args.args, ("world",))
 
     @patch("merchant.field.MapEscape")
     def test_unreachable_node_tries_alternate_travel_before_deferring(self, escape):

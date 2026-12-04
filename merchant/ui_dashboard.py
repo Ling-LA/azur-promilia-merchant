@@ -2,8 +2,10 @@ from datetime import datetime
 import tkinter as tk
 from tkinter import ttk
 
+from .features import BACKGROUND_AVAILABLE, BACKGROUND_DISABLED
 from .food_recipes import KNOWN_FOOD_RECIPES, SHOP_ONLY_FOOD_RECIPES
-from .ui_materials import ChoiceField, material_choices
+from .sale_categories import SALE_CATALOGUE, SALE_CATEGORIES
+from .ui_materials import ChoiceField, material_choices, sale_choices
 from .ui_widgets import (
     BANNER,
     GOLD,
@@ -29,6 +31,7 @@ from .ui_widgets import (
 
 PAGES = {
     "overview": "值守总览",
+    "background": "后台运行",
     "orders": "订单与制作",
     "field": "野外采集",
     "market": "货品出售",
@@ -66,6 +69,7 @@ PAGE_OPTIONS = {
     ),
 }
 COMMANDS = {
+    "minimized-soak": "最小化后台驻留验证",
     "watch": "每日驻留",
     "run": "完整日常",
     "orders": "处理订单",
@@ -126,9 +130,17 @@ class Dashboard:
         self.targets = string(cfg.get("gather_targets", "月麻"))
         self.count = string(cfg.get("gather_nodes", 1))
         self.flight = tk.BooleanVar(root, cfg.get("gather_flight", True))
+        self.avoid_obstacles = tk.BooleanVar(root, cfg.get("gather_avoid_obstacles", True))
+        self.auto_battle = tk.BooleanVar(root, cfg.get("gather_auto_battle", True))
         self.minimize = tk.BooleanVar(root, cfg.get("ui_minimize_on_start", True))
-        self.background_run = tk.BooleanVar(root, cfg.get("background_run", False))
+        self.background_run = tk.BooleanVar(root, BACKGROUND_AVAILABLE and cfg.get("background_run", False))
+        self.background_switch = tk.BooleanVar(root, False)
+        self.background_action = string("开启后台")
+        self.background_note = string("开启后立即收起游戏并静音。任务之间保持收起，关闭后台即可恢复。")
         self.only = string(cfg.get("sale_only", ""))
+        self.sale_categories = {
+            key: tk.BooleanVar(root, cfg[key]) for key in SALE_CATEGORIES
+        }
         self.auto_food = tk.BooleanVar(
             root, cfg.get("food_auto_select", "food_recipe" not in cfg)
         )
@@ -141,6 +153,7 @@ class Dashboard:
         )
         self.task_name, self.stage = string("等待启动任务"), string("待命")
         self.elapsed, self.next_check = string("—"), string("—")
+        self.elapsed_title, self.check_title = string("运行时长"), string("下次检查")
         self.task_detail = string("")
         self.badge, self.status = string("空闲"), string("设置会自动保存")
         self.release_status = string("")
@@ -158,16 +171,19 @@ class Dashboard:
         self.build_main()
         self.badge.trace_add("write", self.paint_state)
         self.paint_state()
-        self.select_page("overview")
+        self.select_page("background" if self.background_run.get() else "overview")
         self.set_busy(False)
         self.show_date()
         self.update_options()
         self.settings_vars = dict(
             **self.vars,
             **self.switches,
+            **self.sale_categories,
             gather_targets=self.targets,
             gather_nodes=self.count,
             gather_flight=self.flight,
+            gather_avoid_obstacles=self.avoid_obstacles,
+            gather_auto_battle=self.auto_battle,
             ui_minimize_on_start=self.minimize,
             background_run=self.background_run,
             sale_only=self.only,
@@ -301,11 +317,11 @@ class Dashboard:
         self.stop.grid(row=0, column=1)
         metrics = tk.Frame(hero, bg=BANNER)
         metrics.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        for col, (title, var) in enumerate(
+        for col, (title, caption, var) in enumerate(
             (
-                ("当前阶段", self.stage),
-                ("运行时长", self.elapsed),
-                ("下次检查", self.next_check),
+                ("当前阶段", "", self.stage),
+                ("", self.elapsed_title, self.elapsed),
+                ("", self.check_title, self.next_check),
             )
         ):
             if col:
@@ -314,7 +330,7 @@ class Dashboard:
                 )
             cell = tk.Frame(metrics, bg=BANNER)
             cell.pack(side="left")
-            label(cell, title, size=11, color=MINT, bg=BANNER).pack(anchor="w")
+            label(cell, title, textvariable=caption, size=11, color=MINT, bg=BANNER).pack(anchor="w")
             label(
                 cell, textvariable=var, size=14, color=WHITE, bg=BANNER, bold=True
             ).pack(anchor="w")
@@ -344,7 +360,7 @@ class Dashboard:
         self.log_file = button(head, "打开文件", self.open_log, compact=True)
         self.log_file.pack(side="right")
         self.log_file.configure(state="disabled")
-        tk.Checkbutton(
+        self.follow_button = tk.Checkbutton(
             head,
             text="跟随最新",
             variable=self.follow,
@@ -356,7 +372,8 @@ class Dashboard:
             bd=0,
             highlightthickness=0,
             command=self.follow_latest,
-        ).pack(side="right", padx=(0, 12))
+        )
+        self.follow_button.pack(side="right", padx=(0, 12))
         tk.Checkbutton(
             head,
             text="仅看提醒",
@@ -393,6 +410,7 @@ class Dashboard:
         self.log.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.log.pack(side="left", fill="both", expand=True)
+        self.log.bind("<Configure>", lambda _event: self.follow_latest())
         for tag, color in {
             "time": "#A2B5C8",
             "info": "#E1EAF2",
@@ -438,6 +456,7 @@ class Dashboard:
             self.body.grid_remove()
         else:
             self.body.grid()
+        self.body.master.rowconfigure(2, weight=2 if self.page == "background" and not self.logs_expanded else 0)
         self.expand_log.configure(text="收起日志" if self.logs_expanded else "展开日志")
 
     def apply_log_filter(self):
@@ -471,7 +490,7 @@ class Dashboard:
 
     def follow_latest(self):
         if self.follow.get():
-            self.log.see("end")
+            self.log.yview_moveto(1.0)
 
     def set_busy(self, busy):
         self.busy = busy
@@ -505,6 +524,17 @@ class Dashboard:
         for child in self.body.winfo_children():
             child.destroy()
         self.actions = []
+        self.body.master.rowconfigure(2, weight=2 if key == "background" else 0)
+        self.body.grid_configure(sticky="nsew" if key == "background" else "ew")
+        if key == "background":
+            if not BACKGROUND_AVAILABLE:
+                label(self.body, BACKGROUND_DISABLED, color=MUTED).pack(anchor="nw", padx=16, pady=14)
+                return
+            from .ui_preview import GamePreviewPage
+
+            GamePreviewPage(self.body, self.background_switch, self.background_action,
+                            self.background_note).pack(fill="both", expand=True)
+            return
         form = tk.Frame(self.body, bg=WHITE)
         form.pack(fill="x", padx=14, pady=10)
         top = tk.Frame(form, bg=WHITE)
@@ -555,10 +585,11 @@ class Dashboard:
             foot = tk.Frame(form, bg=WHITE)
             foot.pack(fill="x", pady=(6, 0))
             self.add_action(foot, "pending", "查看待核对流水", compact=True)
-            Switch(foot, "后台运行（隐窗、静音）", self.background_run).pack(side="left", padx=5)
+            if BACKGROUND_AVAILABLE:
+                button(foot, "打开后台运行", lambda: self.select_page("background"), compact=True).pack(side="left", padx=5)
             tk.Checkbutton(
                 foot,
-                text="启动任务时最小化",
+                text="前台任务启动时最小化面板",
                 variable=self.minimize,
                 font=font(12),
                 bg=WHITE,
@@ -590,7 +621,7 @@ class Dashboard:
                 ],
                 "field": [
                     ("目标材料", self.targets),
-                    ("每种材料采集点数", self.count),
+                    ("手动采集点数（每种材料）", self.count),
                 ],
                 "market": [
                     (FIELDS[k], self.vars[k])
@@ -600,7 +631,7 @@ class Dashboard:
                         "history_days",
                     )
                 ]
-                + [("仅售商品（留空按行情）", self.only)],
+                + [("仅售商品（所选分类内，可留空）", self.only)],
                 "home": [
                     ("烹饪食谱", self.food),
                     (FIELDS["food_batch"], self.vars["food_batch"]),
@@ -626,10 +657,17 @@ class Dashboard:
                 )
                 caption = label(cell, title, size=12, color=SECONDARY)
                 caption.pack(anchor="w")
-                if var is self.targets or var is self.food:
+                if var is self.targets or var is self.food or var is self.only:
                     if var is self.targets:
                         picker = ChoiceField(
                             cell, var, "选择目标材料", material_choices
+                        )
+                    elif var is self.only:
+                        picker = ChoiceField(
+                            cell, var, "选择仅售商品", sale_choices,
+                            editable=True,
+                            annotations={name: SALE_CATEGORIES[group] for name, group in SALE_CATALOGUE.items()},
+                            hint="留空时可出售已开启分类中的商品。不同品质分别勾选。",
                         )
                     else:
                         picker = ChoiceField(
@@ -662,7 +700,17 @@ class Dashboard:
                 )
                 entry.pack(fill="x", ipady=3, pady=(3, 0))
             if key == "field":
-                Switch(form, "骑乘飞行奇波", self.flight).pack(anchor="w", pady=(3, 2))
+                movement = tk.Frame(form, bg=WHITE)
+                movement.pack(anchor="w", pady=(3, 2))
+                Switch(movement, "骑乘飞行奇波", self.flight).pack(side="left")
+                Switch(movement, "识别前方障碍", self.avoid_obstacles).pack(side="left", padx=5)
+                Switch(form, "普通遇敌自动战斗", self.auto_battle).pack(anchor="w", pady=(2, 0))
+            elif key == "market":
+                categories = tk.Frame(form, bg=WHITE)
+                categories.pack(anchor="w", pady=(3, 2))
+                label(categories, "允许出售", size=12, color=SECONDARY).pack(side="left")
+                for setting, title in SALE_CATEGORIES.items():
+                    Switch(categories, title, self.sale_categories[setting]).pack(side="left", padx=4)
             elif key == "home":
                 Switch(top, "自动选择合适食谱", self.auto_food).pack(side="right")
             groups = {

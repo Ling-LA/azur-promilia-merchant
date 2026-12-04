@@ -202,7 +202,7 @@ class SubmitFirstTests(unittest.TestCase):
         ) as app:
             field = app["Field"].return_value
             field.gather_points.return_value = dict(points=3)
-            merchant_tool.main(["gather", "月麻", "--count", "3", "--next", "红果"])
+            merchant_tool.main(["gather", "月麻", "--count", "3", "--next", "红果"], cfg={})
             self.assertEqual(
                 field.gather_points.call_args_list,
                 [call("月麻", 3, 3, True), call("红果", 3, 3, True)],
@@ -228,7 +228,7 @@ class SubmitFirstTests(unittest.TestCase):
             runner.fulfill_need.return_value = dict(
                 item="月麻布", before=10, after=30, target=30
             )
-            merchant_tool.main(["produce", "--slot", "1", "--count", "20"])
+            merchant_tool.main(["produce", "--slot", "1", "--count", "20"], cfg={})
             runner.board.assert_called_once_with(0)
             runner.fulfill_need.assert_called_once_with(need, limit=20, ingredient=None)
             runner.nav.go.assert_called_once_with("orders")

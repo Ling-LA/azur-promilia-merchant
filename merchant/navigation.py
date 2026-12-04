@@ -1,5 +1,7 @@
 """Recognise game menus and navigate between home facilities and the world HUD."""
 
+import os
+from pathlib import Path
 import time
 
 import cv2
@@ -8,8 +10,11 @@ import numpy as np
 from .vision import ASSETS
 from .daily_gift import GIFT_CLOSE, daily_gift_open, daily_gift_page
 from .friend_profile import friend_panel_state, friend_profile_open
-from .map_close import map_close_button, top_right_close_button
-from .map_place import map_place_panel
+from .map_close import (
+    buildings_back_button, catalog_entry_button, map_close_button, map_close_over_pin, top_right_close_button,
+    world_menu_button, world_minimap_button,
+)
+from .map_place import empty_terrain_point, map_place_panel
 from .map_overlap import overlap_rows
 from .waypoint import waypoint_details
 from .map_target import resource_details
@@ -114,8 +119,13 @@ BUILDING_RECIPE_LABELS = {
     "building_close": ((2464, 32, 2518, 87), 0.85),
 }
 HOME_RECEIPTS = {"home_reward", "home_level"}
+HUB_ORDER_SHORTCUT = (2054, 1286)
 COLLECTION_RECEIPTS = HOME_RECEIPTS | {"item_reward"}
 DISMISSIBLE_OVERLAYS = COLLECTION_RECEIPTS | {"daily_gift", "friend_profile"}
+MAP_SCENES = frozenset({
+    "map", "catalog", "map_overlap", "map_pin_editor", "map_place_details",
+    "resource_details", "waypoint_details",
+})
 CLOSE_RECEIPT = {
     "home_reward": (2474, 350),
     "home_level": (1990, 1012),
@@ -304,6 +314,23 @@ class Navigation:
         self.g.hold(key, 0.10)
         self.g.sleep(0.45)
 
+    def close_home_panel(self, scene):
+        if getattr(self.g, "uses_background_touch", False) is not True:
+            self.press("ESC")
+            return
+        previous = None
+        detect = buildings_back_button if scene == "buildings" else top_right_close_button
+        for _ in range(2):
+            frame = self.g.frame()
+            if (scene not in {"hub", "orders", "market", "menu", "buildings"} or self.scene(frame) != scene
+                    or self.item_receipt(frame)):
+                raise SceneUnavailable("当前场景已变化，未触摸右上关闭按钮")
+            point = detect(frame)
+            if point is None or (previous is not None and point != previous):
+                raise SceneUnavailable("未能连续确认右上关闭按钮的位置")
+            previous = point
+        self.click(*previous)
+
     def hub_order_shortcut(self, frame):
         # Check both the home title and the shortcut caption at either supported
         # rendering scale, plus the icon where the click will actually land.
@@ -314,7 +341,7 @@ class Navigation:
             for icon in ("hub_orders_icon", "hub_orders_icon_small")
         )
 
-    def enter_orders_from_hub(self, frame, point=(2054, 1286)):
+    def enter_orders_from_hub(self, frame, point=HUB_ORDER_SHORTCUT):
         # The caller has just observed the hub. A late receipt may leave its
         # title and the shortcut visible behind the overlay.
         current = "hub"
@@ -359,7 +386,7 @@ class Navigation:
             if current != "hub":
                 return
         for _ in range(2):
-            self.press("ESC")
+            self.close_home_panel("hub")
             still_hub = 0
             for _ in range(10):
                 after = self.g.frame()
@@ -393,22 +420,120 @@ class Navigation:
                 return frame
         raise SceneUnavailable("地图已打开，玩家与追踪图层仍在过渡")
 
+    def enter_catalog(self, frame):
+        clicks = stable = 0
+        previous = None
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            scene = self.scene(frame)
+            if scene not in {"map", "map_overlap", "unknown"}:
+                return frame, scene
+            point = catalog_entry_button(frame) if scene != "unknown" else None
+            stable = stable + 1 if point and point == previous else int(bool(point))
+            previous = point
+            # A click on an open stack can just dismiss its list. Recheck the
+            # actual button on the uncovered map before sending one more click.
+            if clicks < 2 and stable >= (2 if clicks == 0 else 7):
+                self.click(*point)
+                clicks += 1
+                stable = 0
+            self.g.sleep(0.16)
+            frame = self.g.frame()
+        raise SceneUnavailable(f"地图未能进入采集图鉴，已核实并点击采集物入口 {clicks} 次")
+
+    def leave_pin_editor(self):
+        self.press("ESC")
+        still_editor = 0
+        deadline = time.monotonic() + 7
+        while time.monotonic() < deadline:
+            frame = self.g.frame()
+            scene = self.scene(frame)
+            if scene not in {"unknown", "map_pin_editor"}:
+                return frame, scene
+            still_editor = still_editor + 1 if scene == "map_pin_editor" else 0
+            if still_editor >= 5:
+                # This panel has create/delete controls but no close X. Toggle
+                # the map once only after confirming Esc left the editor open.
+                self.press("M")
+                return self.wait((MAP_SCENES - {"map_pin_editor"}) | {"world"})
+            self.g.sleep(0.18)
+        raise SceneUnavailable("退出地图标记编辑器后未能确认界面")
+
+    def dismiss_pin_selection(self, scene):
+        if scene == "map_pin_editor":
+            _, reached = self.leave_pin_editor()
+            if reached not in {"map", "map_overlap"}:
+                self.go("map", allow_overlap=True)
+        elif scene == "map_place_details":
+            self.close_map_details(scene)
+
+    def close_map_details(self, scene):
+        if getattr(self.g, "uses_background_touch", False) is True:
+            first = self.g.frame()
+            if self.scene(first) != scene:
+                return self.wait({"map", "map_overlap", "world"})
+            self.g.sleep(0.15)
+            second = self.g.frame()
+            if self.scene(second) != scene:
+                return self.wait({"map", "map_overlap", "world"})
+            point = empty_terrain_point(first, second)
+            if point is None:
+                raise SceneUnavailable("地图详情旁未确认无标记地形，已暂停返回")
+            self.click(*point)
+        else:
+            self.press("ESC")
+        return self.wait({"map", "map_overlap", "world"})
+
     def leave_map_layer(self, layer):
         title, close_button = {
             "map": ("冒险地图", map_close_button),
             "catalog": ("采集图鉴", top_right_close_button),
+            "map_overlap": ("地图重叠标记", top_right_close_button),
         }[layer]
-        self.press("ESC")
+        if getattr(self.g, "uses_background_touch", False) is not True:
+            self.press("ESC")
+
+        def observations(limit):
+            # Map chrome and the world HUD can both disappear during loading.
+            # Only a recognisable layer uses a close-button observation.
+            deadline = time.monotonic() + 12
+            while limit and time.monotonic() < deadline:
+                frame = self.g.frame()
+                scene = self.scene(frame)
+                yield frame, scene
+                if scene != "unknown":
+                    limit -= 1
+                self.g.sleep(0.16)
+
         previous = None
         consecutive = 0
-        # The catalogue can reopen while a waypoint transition is settling.
-        # Allow its original six-second observation window across loading frames.
-        for _ in range(38 if layer == "catalog" else 10):
-            frame = self.g.frame()
-            scene = self.scene(frame)
+        last_frame = None
+        last_scene = "unknown"
+
+        def failure(message):
+            stop_file = os.environ.get("MERCHANT_STOP_FILE")
+            if last_frame is not None and stop_file:
+                path = Path(stop_file).parent / f"exit-{layer}.png"
+                try:
+                    last_frame.save(path)
+                    message += f"（最后识别 {last_scene}，原帧 {path.name}）"
+                except OSError:
+                    pass
+            return SceneUnavailable(message)
+
+        for frame, scene in observations(38 if layer == "catalog" else 10):
+            last_frame, last_scene = frame, scene
             if scene not in {layer, "unknown"}:
                 return frame, scene
             point = close_button(frame) if scene == layer else None
+            if point is None and layer == scene == "map" and (
+                catalog_entry_button(frame) or map_layers_ready(frame)
+            ):
+                # The generic map detector rejects stacked rows or a covered
+                # title. This path already has an independently identified map.
+                point = top_right_close_button(frame)
+            if point is None and scene == layer and layer in {"map", "map_overlap"}:
+                point = map_close_over_pin(frame)
             if point is None:
                 consecutive = 0
             elif (
@@ -423,16 +548,13 @@ class Navigation:
             if consecutive == 3:
                 self.click(*point)
                 break
-            self.g.sleep(0.16)
         else:
-            raise SceneUnavailable(f"退出{title}后未能连续确认原界面及其关闭按钮")
-        for _ in range(38 if layer == "catalog" else 14):
-            self.g.sleep(0.16)
-            frame = self.g.frame()
-            scene = self.scene(frame)
+            raise failure(f"退出{title}后未能连续确认原界面及其关闭按钮")
+        for frame, scene in observations(38 if layer == "catalog" else 14):
+            last_frame, last_scene = frame, scene
             if scene not in {layer, "unknown"}:
                 return frame, scene
-        raise SceneUnavailable(f"已点一次{title}关闭按钮，尚未看到关闭后的界面")
+        raise failure(f"已点一次{title}关闭按钮，尚未看到关闭后的界面")
 
     def leave_recipe(self, frame, depth):
         """Close one recipe layer. A parent can itself be a production page."""
@@ -568,9 +690,10 @@ class Navigation:
 
     def go(self, dest, *, allow_overlap=False):
         """Choose a single verified edge and observe the resulting scene each time."""
+        background_touch = getattr(self.g, "uses_background_touch", False) is True
         visited = set()
         home = {
-            "orders": (2054, 1286),
+            "orders": HUB_ORDER_SHORTCUT,
             "market": (413, 1130),
             "buildings": (287, 966),
             "farm": (1718, 1287),
@@ -619,20 +742,17 @@ class Navigation:
             visited.add(visit)
             if current == "world":
                 key = "M" if dest in {"map", "catalog"} else "ESC"
-                self.press(key)
-                self.wait(
-                    {
-                        "map",
-                        "catalog",
-                        "map_overlap",
-                        "map_pin_editor",
-                        "map_place_details",
-                        "resource_details",
-                        "waypoint_details",
-                    }
-                    if key == "M"
-                    else {"menu"}
-                )
+                if background_touch:
+                    detect, name = (world_minimap_button, "小地图") if key == "M" else (world_menu_button, "菜单")
+                    point = detect(frame)
+                    after = self.g.frame()
+                    fresh = detect(after) if self.scene(after) == "world" else None
+                    if not point or not fresh or max(abs(a - b) for a, b in zip(point, fresh)) > 6:
+                        raise SceneUnavailable(f"世界界面的{name}入口未能在连续两帧中确认")
+                    self.click(*fresh)
+                else:
+                    self.press(key)
+                self.wait(MAP_SCENES if key == "M" else {"menu"})
             elif current == "menu" and dest not in {"map", "world", "catalog"}:
                 entry = next(
                     (
@@ -690,9 +810,12 @@ class Navigation:
             elif current == "farm_tab" and dest == "buildings":
                 self.click(2244, 269)
                 self.wait({"buildings"})
-            elif current == "map" and dest == "catalog":
-                self.click(2467, 955)
-                self.wait({"catalog"})
+            elif dest == "catalog" and (current == "map" or (background_touch and current == "map_overlap")):
+                after, reached = self.enter_catalog(frame)
+                if reached == "catalog":
+                    return after
+                # A previous click on a pin may only now have opened its panel.
+                visited.discard(current)
             elif current in {"map", "catalog"}:
                 after, reached = self.leave_map_layer(current)
                 if reached == dest and reached != "map":
@@ -713,16 +836,27 @@ class Navigation:
                     # Return through that panel's edge before closing the map.
                     visited.discard("map")
             elif current == "map_overlap":
-                self.press("ESC")
-                self.wait({"map", "world"})
+                if background_touch:
+                    after, reached = self.leave_map_layer(current)
+                    if reached == dest and dest != "map":
+                        return after
+                    if reached == "world":
+                        visited.discard("world")
+                else:
+                    self.press("ESC")
+                    self.wait((MAP_SCENES - {"map_overlap"}) | {"world"})
+            elif current == "map_pin_editor":
+                after, reached = self.leave_pin_editor()
+                if reached == dest and reached != "map":
+                    return after
+                if reached == "world":
+                    visited.discard("world")
             elif current in {
                 "waypoint_details",
                 "resource_details",
-                "map_pin_editor",
                 "map_place_details",
             }:
-                self.press("ESC")
-                self.wait({"map", "map_overlap", "world"})
+                self.close_map_details(current)
             elif current == "tracking_transfer":
                 self.click(1280, 882)
                 self.wait({"map", "map_overlap", "catalog"})
@@ -750,6 +884,8 @@ class Navigation:
             }:
                 if current == "details":
                     self.click(2105, 470)
+                elif current in {"orders", "market", "menu", "buildings"}:
+                    self.close_home_panel(current)
                 else:
                     self.press("ESC")
                 self.wait(

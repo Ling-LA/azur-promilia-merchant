@@ -216,6 +216,8 @@ class ActivityLogTests(unittest.TestCase):
             ("下次检查 12-01 13:29:02，F8 停止。", "等待重试"),
             ("当前屏已读全 1 张订单。", "检查订单"),
             ("任务停止 · F8 已停止运行", "已停止"),
+            ("任务停止 · 面板后台已关闭。", "已停止"),
+            ("任务停止 · 后台运行已关闭，正在恢复游戏窗口和声音", "已停止"),
         ]
         for line, phase in stages:
             state.feed(LogEntry.parse(line, "17:00:00"))

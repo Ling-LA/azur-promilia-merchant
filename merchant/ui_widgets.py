@@ -293,6 +293,10 @@ def icon(root, name, size, color):
         rect(14, 3, 21, 8)
         rect(3, 16, 10, 21)
         rect(14, 12, 21, 21)
+    elif name == "background":
+        rect(2, 4, 22, 17)
+        line((12, 17), (12, 20))
+        line((7, 20), (17, 20))
     elif name == "orders":
         line((5, 3), (14, 3), (19, 8), (19, 21), (5, 21), (5, 3))
         line((14, 3), (14, 8), (19, 8))

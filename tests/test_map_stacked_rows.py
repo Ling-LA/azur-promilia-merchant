@@ -218,6 +218,29 @@ class StackedMapReplay(unittest.TestCase):
         )
         self.assertEqual(self.clicks, [(1371, 622), (1658, 755)])
 
+    def test_reopened_map_can_finish_drawing_the_exact_group_after_the_first_row(self):
+        self.play(["追踪", "追踪"], {0})
+        go = self.f.nav.go.side_effect
+        reopened = []
+        # Terrain and controls can already be visible while the resource
+        # icon at the registered position has not finished drawing.
+        loading = self.detail.copy()
+        loading.paste(self.detail.crop((1010, 770, 1180, 940)), (1195, 640))
+
+        def draw_map(scene):
+            frame = go(scene)
+            if scene == "map" and len(self.clicks) == 2:
+                reopened.append(frame)
+                if len(reopened) < 3:
+                    return loading
+            return frame
+
+        self.f.nav.go.side_effect = draw_map
+        self.assertTrue(choose_alternative(self.f, "硬木", self.sprite, history=self.history))
+        self.assertEqual(len(reopened), 3)
+        self.assertEqual(self.selected, [1])
+        self.assertNotEqual(self.clicks[0], self.clicks[2])
+
     def test_old_tracked_site_can_be_on_second_row(self):
         self.play(["追踪", "取消追踪"], {1})
         history = PointHistory()

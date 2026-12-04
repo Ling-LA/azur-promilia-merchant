@@ -10,9 +10,10 @@ import numpy as np
 
 from . import task_events
 from .combat import CombatEncounter
-from .facility import Facility, FieldSource, NoUsableSource, RecipeEntryMoved, SupplyDisabled, Unavailable
+from .facility import Facility, FieldSource, NoUsableSource, RecipeEntryMoved, SupplyDisabled, Unavailable, WorkshopQueued
 from .field import Field, FieldTargetUnavailable, Sprite, ground_resource, health_bars
 from .home import Home
+from .item_names import split_names
 from .market_list import (
     market_first_row_aligned,
     market_last_row_clipped,
@@ -22,6 +23,7 @@ from .market_list import (
 from .navigation import Navigation, SceneUnavailable
 from .ocr import OCRUnavailable
 from .routes import recipes, replay
+from .sale_categories import BASIC_SALE_CATEGORIES, allowed_sale_category, sale_category
 from .store import GAME_ZONE, next_game_reset
 from .strategy import (
     assess_sale,
@@ -51,6 +53,10 @@ class GameDayChanged(Stopped):
 
 class ReceiptPending(Stopped):
     """The previous irreversible operation could not be verified on screen."""
+
+
+class BasicMaterialCancelled(Stopped):
+    """The game rejected our classification and returned to the unchanged market."""
 
 
 def market_products(state):
@@ -109,6 +115,20 @@ def market_cart_icon_matches(before, product, cart):
     )
 
 
+def market_source_removed(before_names, after_names, selected):
+    # After removing one card, its neighbours close the gap in the same order.
+    # The viewport may gain cards at either end when the last row reflows.
+    if before_names.count(selected) != 1 or selected in after_names or not all(after_names):
+        return False
+    remaining = tuple(name for name in before_names if name != selected)
+    if not remaining:
+        return not after_names
+    return all(remaining) and any(
+        tuple(after_names[start:start + len(remaining)]) == remaining
+        for start in range(len(after_names) - len(remaining) + 1)
+    )
+
+
 def identity(card):
     return (
         card["name"],
@@ -131,6 +151,22 @@ def unnamed_order_material(card):
         and needs[0]["have"] >= 0
     ):
         return single_item_title(card.get("name"))
+    return None
+
+
+def unidentified_order_need(card):
+    if (
+        card.get("name") and card.get("reward")
+        and card.get("tier") in {"普通", "中级", "高级"}
+        and card.get("state") in SUBMIT_BUTTONS | {"材料不足"}
+    ):
+        for index, need in enumerate(card["needs"]):
+            if (
+                not need.get("item") and type(need.get("want")) is int
+                and need["want"] > 0 and type(need.get("have")) is int
+                and need["have"] >= 0
+            ):
+                return index
     return None
 
 
@@ -202,6 +238,12 @@ def receipt_detail(kind, payload, state):
             (c for c in state["orders"] if c["slot"] == payload["slot"]), None
         )
         if replacement:
+            if identity(replacement) == identity(payload["card"]):
+                return (
+                    f"免费刷新 {payload['remaining']} → {state['refresh']}，"
+                    f"订单余量 {state['quota'][0]}/{state['quota'][1]}，余额 {state['balance']}，"
+                    f"第{payload['slot'] + 1}张仍显示「{replacement['name']}」及相同材料"
+                )
             fields.append(
                 (
                     f"第{payload['slot'] + 1}张订单",
@@ -277,6 +319,31 @@ def verified(kind, payload, state):
     slot = next((c for c in state["orders"] if c["slot"] == payload.get("slot")), None)
     changed = slot is None or identity(slot) != identity(before)
     if kind == "refresh":
+        if slot is not None and not changed:
+            # A free roll can leave exactly the same visible commission. Only
+            # attest the spent free use, with both wallet and full board known.
+            quota = state.get("quota")
+            cards = state["orders"]
+            return bool(
+                payload.get("order_card") == json.dumps(identity(before), ensure_ascii=False)
+                and slot["slot"] == before.get("slot")
+                and complete_order(before) and complete_order(slot)
+                and has_free_refresh_control(before) and has_free_refresh_control(slot)
+                and slot["tier"] == before["tier"]
+                and slot.get("reward_up") == before.get("reward_up")
+                and all(
+                    type(new["have"]) is int and new["have"] == old["have"] >= 0
+                    and type(new["want"]) is int and new["want"] > 0
+                    for new, old in zip(slot["needs"], before["needs"])
+                )
+                and type(payload.get("balance")) is int
+                and state.get("balance") == payload["balance"]
+                and quota and tuple(quota) == tuple(payload.get("quota") or ())
+                and quota[0] == len(cards) == len({c["slot"] for c in cards})
+                and valid_refresh_reading(payload.get("remaining"))
+                and valid_refresh_reading(state.get("refresh"))
+                and state["refresh"] == payload["remaining"] - 1
+            )
         previous_name = single_item_title(before.get("name"))
         new_name = unnamed_order_material(slot) if slot else None
         visible_replacement = (
@@ -611,7 +678,7 @@ class Runner:
                     )
         return fresh, None
 
-    def identify_order_material(self, state, card, expected):
+    def identify_order_material(self, state, card, expected, index=0):
         def material(view):
             if (
                 not view
@@ -625,19 +692,14 @@ class Runner:
                 return None
             current = rows[0]
             if (
-                unnamed_order_material(current) != expected
-                or current["name"] != card["name"]
-                or current["reward"] != card["reward"]
+                identity(current) != identity(card)
                 or current["tier"] != card["tier"]
                 or current["state"] != card["state"]
+                or unidentified_order_need(current) != index
+                or any(a["have"] != b["have"] for a, b in zip(current["needs"], card["needs"]))
             ):
                 return None
-            need, old = current["needs"][0], card["needs"][0]
-            return (
-                need
-                if (need["have"], need["want"]) == (old["have"], old["want"])
-                else None
-            )
+            return current["needs"][index]
 
         if not material(self.locate_order(card["slot"])):
             return False
@@ -660,33 +722,42 @@ class Runner:
             name = self.r.fields(
                 detail, {"name": ("detail_name", (1090, 482, 1790, 551), False)}
             )["name"]
-            if name != expected:
+            if not name or name != expected:
                 matches = [
                     label
                     for label, _ in self.nav.labels(detail, (1085, 482, 1785, 550))
                 ]
-                if matches == [expected]:
+                # Some commission titles describe the craft or abbreviate its
+                # name. Require both detail readers to agree on the actual item.
+                if not name and expected and matches == [expected]:
                     name = expected
+                elif matches != [name]:
+                    name = None
+            if not name or single_item_title(name + "大量供应") != name:
+                break
             names.append(name)
         if self.nav.scene(detail) == "details":
             self.nav.click(2105, 470)
         after, _ = self.nav.wait({"orders"})
         self.check_day()
         current = material(self.r.read(after, self.board_scroll))
-        if names != [expected, expected] or current is None:
+        if len(names) != 2 or names[0] != names[1] or current is None:
             return False
         current_icon = self.r.order_item_picture(after, current)
+        center = np.asarray(current_icon.convert("L"))[10:-10, 10:-10]
+        dark, light = np.percentile(center, (10, 90))
         if (
-            difference(miniature(picture, (26, 26)), miniature(current_icon, (26, 26)))
+            light - dark < 30
+            or difference(miniature(picture, (26, 26)), miniature(current_icon, (26, 26)))
             >= 6
         ):
             return False
-        self.r.remember_order_item(expected, current_icon)
+        self.r.remember_order_item(names[0], current_icon)
         self.log(
-            f"第 {card['slot'] + 1} 张订单的唯一材料已由详情双读核实为 {expected}，已保存卡面图标。",
+            f"第 {card['slot'] + 1} 张订单的第 {index + 1} 项材料已由详情双读核实为 {names[0]}，已保存卡面图标。",
             flush=True,
         )
-        return True
+        return names[0]
 
     def merge_board_view(self, state, view, submitted_slot=None):
         quota = state["quota"]
@@ -934,7 +1005,11 @@ class Runner:
         self.steps += amount
 
     def gather_shortage(self, source):
-        field = Field(self.nav, self.db, self.log)
+        field = Field(
+            self.nav, self.db, self.log,
+            avoid_obstacles=self.cfg.get("gather_avoid_obstacles", True),
+            auto_battle=self.cfg.get("gather_auto_battle", True),
+        )
         missing = source.missing
         target = getattr(source, "target", None)
         initial = None
@@ -1235,6 +1310,16 @@ class Runner:
         if row:
             task_events.step("复核未决流水", f"流水 {row['id']}")
             payload = json.loads(row["payload"])
+            if row["kind"] == "claim":
+                if self.facility.recover_workshop_claim(row["id"], payload, row["day"]):
+                    return
+                raise ReceiptPending(
+                    f"流水 {row['id']} 工坊领取待核对，{payload.get('item', '货品')} 领取前库存 "
+                    f"{payload.get('stock_before', '未知')}。请在工坊打开对应配方，复核原完成格和领取后库存。"
+                )
+            if row["kind"] == "craft" and row["day"] == self.db.day and payload.get("prior_queue"):
+                if self.facility.recover_queued_craft(row["id"], payload, row["day"]):
+                    return
             if row["kind"] == "dispatch":
                 from .dispatch import Dispatch
 
@@ -1296,9 +1381,23 @@ class Runner:
                     Home(self).baskets([key], pending=row["id"])
                     return
             if row["kind"] in {"refresh", "submit", "sell"}:
-                for _ in range(5):
+                selling = row["kind"] == "sell"
+                opened_market = False
+                for _ in range(8 if selling else 5):
                     frame = self.g.frame()
-                    state = self.r.read(frame, payload.get("board_scroll", 0))
+                    state = (
+                        self.r.sale_receipt(frame) if selling else
+                        self.r.read(frame, payload.get("board_scroll", 0))
+                    )
+                    if selling and not opened_market and state["scene"] != "market":
+                        scene = self.nav.scene(frame)
+                        if scene in {"orders", "hub", "world", "menu", "market_settlement", "market_news"}:
+                            opened_market = True
+                            try:
+                                frame = self.nav.go("market")
+                            except SceneUnavailable:
+                                continue
+                            state = self.r.sale_receipt(frame)
                     if self.receipt_matches(row["kind"], row["day"], payload, state):
                         self.finish_receipt(
                             row["id"], row["kind"], row["day"], payload, state
@@ -1307,6 +1406,28 @@ class Runner:
                     if state["scene"] == "unknown":
                         self.facility.dismiss_reward(frame)
                     self.g.sleep(0.35)
+                if selling:
+                    week = state.get("week")
+                    wallet = payload.get("balance")
+                    total = payload["total"]
+                    wallet_target = wallet + total if wallet is not None else "未读出"
+                    weekly = week[0] if week else "未读出"
+                    current_wallet = state.get("balance")
+                    raise ReceiptPending(
+                        f"流水 {row['id']} 待核对，出售{payload.get('name', '货品')}应收 {total}。"
+                        f"预计本周收入 {payload['week'] + total}，当前 {weekly}。"
+                        f"预计余额 {wallet_target}，当前 {current_wallet if current_wallet is not None else '未读出'}。"
+                        "请在货品出售页查看本周收入和待售栏后重试。"
+                    )
+                if row["kind"] == "refresh":
+                    slot = payload["slot"]
+                    card = next((c for c in state.get("orders", ()) if c["slot"] == slot), {})
+                    raise ReceiptPending(
+                        f"流水 {row['id']}（refresh）待核对。第 {slot + 1} 张原卡「{payload['card']['name']}」，"
+                        f"当前「{card.get('name') or '未读出'}」。免费刷新应从 {payload['remaining']} "
+                        f"降至 {payload['remaining'] - 1}，当前 {state.get('refresh')}；"
+                        f"看板 {state.get('quota')}，余额 {state.get('balance')}，界面 {state['scene']}。"
+                    )
             raise ReceiptPending(
                 f"流水 {row['id']}（{row['kind']}）待核对，使用 pending 查看原始读数"
             )
@@ -1591,7 +1712,11 @@ class Runner:
             or not 0 <= confirmed <= payload["points"]
         ):
             return False
-        field = Field(self.nav, self.db, self.log)
+        field = Field(
+            self.nav, self.db, self.log,
+            avoid_obstacles=self.cfg.get("gather_avoid_obstacles", True),
+            auto_battle=self.cfg.get("gather_auto_battle", True),
+        )
         previous = self.nav.frame_observer
         self.nav.frame_observer = field.combat.frame
         day = self.db.day
@@ -1651,9 +1776,9 @@ class Runner:
                         else:
                             return False
                     owned, tracking, frame = stock()
-                except CombatEncounter:
+                except CombatEncounter as encounter:
                     unchanged = 0
-                    field.combat.retreat()
+                    field.combat.resolve(encounter)
                     continue
                 if owned is not None and owned - before >= max(1, confirmed):
                     verified_gain(owned)
@@ -1713,8 +1838,8 @@ class Runner:
                 field.clear_rejected_picks(item)
                 field.gathering_routes.pop(item, None)
                 return True
-        except CombatEncounter:
-            field.combat.retreat()
+        except CombatEncounter as encounter:
+            field.combat.resolve(encounter)
             return False
         finally:
             self.nav.frame_observer = previous
@@ -1896,7 +2021,7 @@ class Runner:
     def dialog(self, kind, frame):
         # Require both transaction-specific context and the actual confirm control.
         if kind == "sell":
-            return (1670, 884) if self.sell_confirmation(frame) else None
+            return (1670, 884) if self.sell_confirmation(frame) == "selected_goods" else None
         im = frame.crop((440, 270, 2120, 1190)).resize((1260, 690))
         words = self.r.ocr.words(im)
         body = "".join(str(w[0]) for w in words).replace(" ", "")
@@ -1924,7 +2049,37 @@ class Runner:
                 return round(440 + (x + w) / 0.75), round(270 + (y + h / 2) / 0.75)
         return None
 
+    def cancel_basic_material_sale(self, number, payload):
+        self.facility.click(1280, 884)
+        stable = 0
+        last_slots = None
+        for _ in range(8):
+            self.g.sleep(0.35)
+            frame = self.g.frame()
+            state = self.r.sale_receipt(frame)
+            slots = market_cart_slots(frame) if state["scene"] == "market" else None
+            if (
+                self.db.day != self.run_day
+                or slots not in (0, 1)
+                or self.sell_confirmation(frame, allow_ocr_only=False) is not None
+                or not state.get("week")
+                or state["week"][0] != payload["week"]
+                or payload.get("balance") is None
+                or state.get("balance") != payload["balance"]
+                or state.get("income") != (payload["total"] if slots else 0)
+            ):
+                stable = 0
+                continue
+            stable = stable + 1 if slots == last_slots else 1
+            last_slots = slots
+            if stable >= 2:
+                self.db.finish(number, "cancelled", "游戏提示基础素材，已取消并核对原余额、周收入和待售栏")
+                raise BasicMaterialCancelled("游戏提示所选货品包含基础素材，已取消出售")
+        raise ReceiptPending(f"已点击取消基础素材出售，流水 {number} 的钱包、额度或待售栏尚未核实")
+
     def transact(self, kind, payload, xy):
+        if kind == "sell" and not allowed_sale_category(payload.get("name"), self.cfg):
+            raise Stopped("商品不在所选出售分类，已停止出售")
         self.tick()
         # Sales performed this guard immediately before staging their stack.
         self.check_day(before_transaction=kind != "sell")
@@ -1937,7 +2092,7 @@ class Runner:
         deadline = time.monotonic() + 9
         while time.monotonic() < deadline:
             frame = self.g.frame()
-            state = self.r.read(frame, self.board_scroll)
+            state = self.r.sale_receipt(frame) if kind == "sell" else self.r.read(frame, self.board_scroll)
             if self.receipt_matches(kind, self.run_day, payload, state):
                 detail = self.finish_receipt(n, kind, self.run_day, payload, state)
                 self.log(f"已核对 {kind}，流水 {n}，{detail}")
@@ -1947,7 +2102,9 @@ class Runner:
             if self.db.day == self.run_day:
                 if kind == "sell" and (unknown or state["scene"] == "market"):
                     stage = self.sell_confirmation(frame, allow_ocr_only=unknown)
-                    if stage:
+                    if stage == "basic_material" and sale_category(payload["name"]) not in BASIC_SALE_CATEGORIES:
+                        self.cancel_basic_material_sale(n, payload)
+                    if stage in {"selected_goods", "basic_material"}:
                         ok = (1670, 884)
                 elif unknown and kind not in confirmed:
                     ok = self.dialog(kind, frame)
@@ -1958,11 +2115,7 @@ class Runner:
                     # Each distinct confirmation can start its own transition.
                     # A lingering copy of the same dialog gets no new input or time.
                     deadline = time.monotonic() + 9
-                    label = (
-                        "基础素材售卖提醒"
-                        if stage == "basic_material"
-                        else "所选货品出售"
-                    )
+                    label = "基础素材出售" if stage == "basic_material" else "所选货品出售"
                     self.log(f"流水 {n} 已确认「{label}」，等待出售回执。")
             elif unknown and not ok:
                 self.facility.dismiss_reward(frame)
@@ -1982,11 +2135,15 @@ class Runner:
             raise ValueError("单次任务的刷新上限必须为正整数，且仅适用于刷新任务")
         task_events.step("进入订单看板", "检查可刷新的订单" if refresh_only else "检查订单和材料缺口")
         self.page("orders")
-        blocked = set()
+        blocked = {}
         policy_deferred = set()
         field_retries = {}
         self.field_retry_at = None
+        workshop_cards = self.db.workshop_order_cards(self.run_day)
+        workshop_rechecks = {}
+        workshop_started = {}
         inspected_materials = set()
+        rescanned_slots = set()
         observations = self.db.unavailable_order_sources(self.run_day)
         previous_refresh = self.db.last_order_refresh(self.run_day)
         refreshed = 0
@@ -2012,14 +2169,14 @@ class Runner:
             no_source, original = order_source_slots(
                 state["orders"], observations, self.routes
             )
-            skip_refresh = set()
+            unchanged_refresh = set()
             if (
                 previous_refresh
                 and previous_refresh.get("card")
                 and type(previous_refresh.get("remaining")) is int
                 and state.get("refresh") == previous_refresh["remaining"] - 1
             ):
-                skip_refresh = {
+                unchanged_refresh = {
                     c["slot"]
                     for c in state["orders"]
                     if c["slot"] == previous_refresh.get("slot")
@@ -2036,8 +2193,17 @@ class Runner:
                 for c in state["orders"]
                 if changed_reads[(c["slot"], identity(c), tuple(state["quota"]))] >= 2
             }
-            skip_refresh.update(
+            waiting_workshop = {
+                identity(c): c["slot"] for c in state["orders"]
+                if identity(c) in workshop_rechecks
+                and any(n["have"] < n["want"] for n in c["needs"])
+            }
+            waiting_slots = {
+                c["slot"] for c in state["orders"] if identity(c) in waiting_workshop
+            }
+            skip_refresh = unchanged_refresh.union(
                 c["slot"] for c in state["orders"] if identity(c) in policy_deferred
+                or json.dumps(identity(c), ensure_ascii=False) in workshop_cards
             )
             visible = (
                 {c["slot"] for c in self.board_view["orders"]}
@@ -2067,7 +2233,7 @@ class Runner:
                     lambda _: True,
                     prices=self.db.today_prices(),
                     blocked_slots=blocked_slots,
-                    waiting_slots=unreadable_slots,
+                    waiting_slots=unreadable_slots | waiting_slots,
                     no_source_slots=no_source,
                     original_source_slots=original,
                     skip_refresh_slots=skip_refresh,
@@ -2082,16 +2248,17 @@ class Runner:
                     (
                         c
                         for c in ranked["orders"]
-                        if unnamed_order_material(c)
+                        if unidentified_order_need(c) is not None
                         and (c["slot"], identity(c)) not in inspected_materials
                     ),
                     None,
                 )
                 if unknown is not None:
                     inspected_materials.add((unknown["slot"], identity(unknown)))
+                    index = unidentified_order_need(unknown)
                     try:
                         confirmed = self.identify_order_material(
-                            state, unknown, unnamed_order_material(unknown)
+                            state, unknown, unnamed_order_material(unknown), index
                         )
                     except SceneUnavailable as error:
                         self.nav.go("orders")
@@ -2099,7 +2266,7 @@ class Runner:
                         confirmed = False
                     if not confirmed:
                         self.log(
-                            f"第 {unknown['slot'] + 1} 张 {unknown['name']} 的单一材料未能由详情核实，本轮保留原卡。",
+                            f"第 {unknown['slot'] + 1} 张 {unknown['name']} 的第 {index + 1} 项材料未能由详情核实，本轮保留原卡。",
                             flush=True,
                         )
                     if self.slot_positions:
@@ -2107,10 +2274,8 @@ class Runner:
                             resolved = dict(
                                 unknown,
                                 needs=[
-                                    dict(
-                                        unknown["needs"][0],
-                                        item=unnamed_order_material(unknown),
-                                    )
+                                    dict(n, item=confirmed) if j == index else n
+                                    for j, n in enumerate(unknown["needs"])
                                 ],
                             )
                             state = dict(
@@ -2123,6 +2288,25 @@ class Runner:
                         snapshot = self.merge_board_view(state, self.read())
                     continue
             if not choice:
+                unread = {c["slot"] for c in state["orders"] if not complete_order(c)}
+                if not refresh_only and unread - rescanned_slots:
+                    rescanned_slots.update(unread)
+                    self.log("仍有订单的读数不全，重新扫描看板并复核材料。", flush=True)
+                    inspected_materials.clear()
+                    continue
+                if waiting_workshop and not refresh_only:
+                    first = min(waiting_workshop, key=workshop_rechecks.get)
+                    delay = max(0.0, workshop_rechecks.pop(first) - time.monotonic())
+                    task_events.step("复查工坊队列", f"第 {waiting_workshop[first] + 1} 张订单，{delay:.0f} 秒后核对", state="等待中")
+                    while delay > 0:
+                        if maintenance_due and maintenance_due():
+                            self.unsolved = state["orders"]
+                            return None
+                        interval = min(15.0, delay)
+                        self.g.sleep(interval)
+                        self.check_day()
+                        delay -= interval
+                    continue
                 self.unsolved = state["orders"]
                 self.field_retry_at = min(
                     (
@@ -2151,6 +2335,24 @@ class Runner:
                     self.log(
                         f"刷新余量未核实（本次读数 {state.get('refresh')}，上次已确认余量 {last_remaining}），已保留剩余订单。"
                     )
+                if not refresh_only:
+                    for c in self.unsolved:
+                        reason = blocked.get(identity(c))
+                        if c["slot"] in unread:
+                            reason = "卡面或材料详情仍未读全"
+                        elif c["slot"] in unreadable_slots:
+                            reason = "操作前两次复核不一致"
+                        elif c["slot"] in no_source:
+                            reason = "缺料且已核实无可用来源"
+                            if c["slot"] in unchanged_refresh:
+                                reason += "；上次已扣 1 次免费刷新，当前仍为同一张卡，保留剩余次数"
+                        needs = "、".join(
+                            f"{n['item'] or '未识别材料'} {n['have']}/{n['want']}" for n in c["needs"]
+                        )
+                        self.log(
+                            f"第 {c['slot'] + 1} 张「{c['name'] or '未识别订单'}」仍待处理："
+                            f"{needs}。{reason or c['state'] or '按钮未识别'}", flush=True,
+                        )
                 return state
             action, card, need = choice
             if action == "scan":
@@ -2193,6 +2395,7 @@ class Runner:
                 if need:
                     need = fresh_card["needs"][card["needs"].index(need)]
                 checking = need
+                self.facility.order_card = json.dumps(identity(fresh_card), ensure_ascii=False)
                 try:
                     try:
                         result = self.fulfill_order_need(need)
@@ -2238,6 +2441,27 @@ class Runner:
                             snapshot = self.board_after_supply(
                                 state, fresh_card, need, result
                             )
+                except WorkshopQueued as queue:
+                    if self.db.pending():
+                        raise Stopped("工坊操作尚有未决流水，需先核对")
+                    self.check_day()
+                    key = identity(fresh_card)
+                    now = time.monotonic()
+                    if queue.started or key not in workshop_started:
+                        workshop_started[key] = now
+                    if now - workshop_started[key] >= 3600:
+                        blocked[key] = f"{queue.item} 所在工坊队列一小时仍未完成"
+                    else:
+                        delay = (
+                            max(1, min(300, queue.seconds + 1)) if queue.seconds is not None else
+                            max(1, min(30, self.cfg["production_wait_seconds"]))
+                        )
+                        workshop_rechecks[key] = now + delay
+                    workshop_cards.add(self.facility.order_card)
+                    self.order_stock.clear()
+                    task_events.step("工坊排队", f"{queue}，返回看板处理其他订单", state="等待中")
+                    snapshot = self.reopen_order_view(state)
+                    continue
                 except Unavailable as error:
                     if self.db.pending():
                         raise
@@ -2264,7 +2488,7 @@ class Runner:
                     if snapshot is not None:
                         self.update_order_stock(snapshot)
                     if not confirmed_unavailable:
-                        blocked.add(identity(card))
+                        blocked[identity(card)] = str(error)
                         if isinstance(error, SupplyDisabled):
                             policy_deferred.add(identity(card))
                         field_error = error.__cause__
@@ -2275,6 +2499,8 @@ class Runner:
                             field_retries[identity(card)] = field_error.retry_at
                     self.log(str(error))
                     continue
+                finally:
+                    self.facility.order_card = None
                 continue
             dx = (0, 404, 807, 1210)[slot % 4] + fresh_card.get("offset_x", 0)
             dy = fresh_card.get("offset_y", 0)
@@ -2285,6 +2511,7 @@ class Runner:
                 balance=fresh["balance"],
                 quota=fresh["quota"],
                 board_scroll=self.board_scroll,
+                order_card=json.dumps(identity(fresh_card), ensure_ascii=False),
             )
             xy = (1184 + dx, 296 + dy) if action == "refresh" else (1054 + dx, 786 + dy)
             if source_refresh:
@@ -2307,8 +2534,24 @@ class Runner:
                 snapshot = self.board_after_submit(state, slot)
 
     def scroll(self, ticks, *, alternate=False):
-        point = (1460, 845) if alternate else (1170, 760)
-        self.g.scroll(*point, ticks)
+        aligned = getattr(self.g, "uses_aligned_pointer", False) is True
+        if aligned or getattr(self.g, "uses_background_touch", False) is True:
+            if not ticks:
+                return
+            self.market_list_frame()
+            if aligned:
+                self.g.scroll(1308, 845 if alternate else 760, ticks)
+            else:
+                # Swipe in the gutter between both card columns. Keep enough of
+                # the previous viewport in view for the next price scan.
+                distance = max(-320, min(320, ticks * 64))
+                middle = 850 if alternate else 730
+                start = (1308, middle - distance // 2)
+                end = (start[0], start[1] + distance)
+                self.g.drag(start, end)
+        else:
+            point = (1460, 845) if alternate else (1170, 760)
+            self.g.scroll(*point, ticks)
         self.g.sleep(0.5)
 
     def market_list_frame(self):
@@ -2377,6 +2620,7 @@ class Runner:
         raise SceneUnavailable("商品列表持续移动，尚未核实底部")
 
     def market_offers(self, uncertain, protected, only):
+        selected = set(split_names(only or ""))
         quote_day = self.db.day
         samples = defaultdict(Counter)
         task_events.step("市场扫描", "定位商品列表顶部，读取首屏报价")
@@ -2401,7 +2645,7 @@ class Runner:
             price, qty, rise = ranking[0][0]
             product = dict(name=name, price=price, qty=qty, rise=rise)
             inventory.append(product)
-            if only and name != only:
+            if only and name not in selected:
                 skipped["非指定商品"] += 1
                 continue
             value, reason = assess_sale(product, self.db, self.cfg, uncertain, protected)
@@ -2421,7 +2665,7 @@ class Runner:
         task_events.step("筛选商品", detail, state="成功")
         return len(inventory), offers, state
 
-    def verify_market_cart(self, before, product, target):
+    def verify_market_cart(self, before, product, target, before_names):
         observations = []
         corroborated = 0
         for attempt in range(3):
@@ -2446,15 +2690,15 @@ class Runner:
                 corroborated = 0
                 continue
             present = target["name"] in names
-            # If the visible names are incomplete, require the slot artwork
-            # to match the source card we just checked at its original price.
-            source_left = not present and (
-                (bool(names) and all(names))
-                or market_cart_icon_matches(before, product, frame)
+            # Scrolling can hide the source even when a different item with the
+            # same total is staged. Require its artwork in the only occupied slot.
+            same_item = (
+                market_source_removed(before_names, names, target["name"])
+                and market_cart_icon_matches(before, product, frame)
             )
-            if source_left and income == target["total"]:
+            if same_item and income == target["total"]:
                 return True
-            if source_left and reread == target["total"]:
+            if same_item and reread == target["total"]:
                 corroborated += 1
                 if corroborated >= 2:
                     return True
@@ -2462,7 +2706,7 @@ class Runner:
                 corroborated = 0
             observations.append(
                 f"单槽，金额={income}，橙字复读={reread}，"
-                f"原商品{'仍在' if present else '已离开' if source_left else '未读清'}"
+                f"原商品{'仍在' if present else '图样相符' if same_item else '图样未核实'}"
             )
 
         self.log(
@@ -2509,6 +2753,7 @@ class Runner:
         )
         report = []
         deferred = {}
+        rejected = set()
         while True:
             self.check_day()
             if report:
@@ -2523,7 +2768,7 @@ class Runner:
                         uncertain, protected, only
                     )
                     deferred = {p["name"]: p for p in report if p["name"] in deferred}
-                    report = [p for p in report if p["name"] not in deferred]
+                    report = [p for p in report if p["name"] not in deferred and p["name"] not in rejected]
                 except NoMarketQuotes as error:
                     if not sold:
                         task_events.step("市场扫描", str(error), state="失败")
@@ -2630,7 +2875,8 @@ class Runner:
                     raise Stopped("本轮已达到操作预算")
                 self.facility.click(match["x"], match["y"])
                 task_events.step("待售核对", f"已在第 {page} 屏选中 {stack}，核对待售栏金额")
-                if not self.verify_market_cart(before, match, target):
+                before_names = tuple(p["name"] for p in current["products"])
+                if not self.verify_market_cart(before, match, target, before_names):
                     deferred[target["name"]] = target
                     report.remove(target)
                     task_events.step("待售核对", f"{target['name']} 金额未核实，本组已撤回并暂缓", state="跳过")
@@ -2640,9 +2886,15 @@ class Runner:
                     task_events.step("提交出售", f"待售栏已核实 {stack}，提交并等待回执")
                     self.transact(
                         "sell",
-                        dict(**target, week=state["week"][0], balance=state["balance"]),
+                        dict(**target, week=current["week"][0], balance=current.get("balance")),
                         (2110, 1165),
                     )
+                except BasicMaterialCancelled:
+                    self.restore_market_cart(before, match)
+                    rejected.add(target["name"])
+                    report.remove(target)
+                    task_events.step("市场出售", f"{target['name']} 收到基础素材提醒，已撤回并跳过", state="跳过")
+                    break
                 except GameDayChanged:
                     if not self.db.pending():
                         self.restore_market_cart(before, match)

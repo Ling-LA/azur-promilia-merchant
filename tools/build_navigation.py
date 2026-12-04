@@ -104,6 +104,11 @@ if __name__ == "__main__":
             if len(glyphs) == len(value):
                 for i, (key, glyph) in enumerate(zip(value, glyphs)):
                     digits[f"{key}-{name}{i}"] = glyph
+    with Image.open(ROOT / "tests/fixtures/flax-rock-range.png") as samples:
+        for y, value in ((330, "99"), (465, "100")):
+            for i, (digit, glyph) in enumerate(zip(value, range_glyphs(samples, 78, y), strict=True)):
+                if digit in "19":
+                    digits[f"{digit}-wall{y}-{i}"] = glyph
     np.savez_compressed(ASSETS / "digits.npz", **digits)
     regular = {}
     for name in ("arial.ttf", "segoeui.ttf", "msyh.ttc"):
