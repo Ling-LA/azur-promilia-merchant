@@ -9,7 +9,7 @@ import sys
 import sysconfig
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from merchant import runtime
 
@@ -18,6 +18,26 @@ ROOT = Path(runtime.__file__).resolve().parents[1]
 
 
 class RuntimeDependencies(unittest.TestCase):
+    def test_setup_checks_the_native_worker_before_loading_bundled_models(self):
+        with patch.object(os, "environ", {"SystemRoot": "C:/Windows"}):
+            run = Mock(return_value=0)
+            runtime.prepare_ocr("local-python", run, Mock())
+            run.assert_called_once_with(*runtime.windows_ocr_command(), "-CheckLanguage", timeout=30)
+
+    def test_missing_or_unlaunchable_native_ocr_checks_models_in_the_target_venv(self):
+        with patch.object(os, "environ", {"SystemRoot": "C:/Windows"}):
+            for native in (1, 2, FileNotFoundError(), subprocess.TimeoutExpired("powershell", 30)):
+                with self.subTest(native=native):
+                    run = Mock(side_effect=[native, 0])
+                    runtime.prepare_ocr("local-python", run, Mock())
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args.args, ("local-python", "-m", "merchant.portable_ocr", "--check"))
+
+    def test_failed_bundled_model_check_reports_a_repair_for_the_program_files(self):
+        with patch.object(os, "environ", {"SystemRoot": "C:/Windows"}):
+            with self.assertRaisesRegex(RuntimeError, "Windows 完整包"):
+                runtime.prepare_ocr("local-python", Mock(side_effect=[2, 1]), Mock())
+
     def test_windows_requirements_install_the_distribution_which_provides_pythoncom(self):
         from pip._vendor.packaging.requirements import Requirement
 
@@ -51,6 +71,7 @@ class RuntimeDependencies(unittest.TestCase):
 
             def allow_probe_only(command, **kwargs):
                 if isinstance(command, list) and command[-2:] == [runtime.__file__, "--check"]:
+                    kwargs["env"] = {**os.environ, "PYTHONPATH": directory, "MERCHANT_TEST_MISSING": missing}
                     return real_popen(command, **kwargs)
                 env = kwargs["env"]
                 repairs.append((env["MERCHANT_SETUP_NEEDED"], env["MERCHANT_UPDATED"]))
@@ -58,8 +79,7 @@ class RuntimeDependencies(unittest.TestCase):
             with patch.object(runtime, "MARKER", marker), patch.object(subprocess, "Popen", allow_probe_only):
                 for missing in ("pythoncom", "cv2", "cvtColor"):
                     for updated in (False, True):
-                        env = {"PYTHONPATH": directory, "MERCHANT_TEST_MISSING": missing}
-                        with self.subTest(missing=missing, updated=updated), patch.dict(os.environ, env):
+                        with self.subTest(missing=missing, updated=updated):
                             repairs.clear()
                             self.assertFalse(runtime.ready_for_dashboard(updated))
                             self.assertEqual(repairs, [("1", str(int(updated)))])
@@ -110,7 +130,7 @@ assert 'merchant.vision' not in sys.modules
         class WorkerReached(Exception):
             pass
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ), \
+        with tempfile.TemporaryDirectory() as directory, patch.object(os, "environ", dict(os.environ)), \
                 patch.object(sys, "argv", [str(ROOT / "merchant_ui.py"), "--worker", directory]), \
                 patch.object(runtime, "ready_for_dashboard") as check, \
                 patch("merchant.updater.application_session", side_effect=WorkerReached), \

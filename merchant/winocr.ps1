@@ -16,15 +16,31 @@ function Wait-Operation($operation, [Type]$resultType) {
     $task = $op.MakeGenericMethod($resultType).Invoke($null, @($operation))
     $task.GetAwaiter().GetResult()
 }
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new("zh-Hans"))
+$languages = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages
+$engine = $null
+foreach ($language in $languages) {
+    if ($language.LanguageTag -match '^zh(-|$)' -and $language.Script -eq 'Hans') {
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($language)
+        if ($engine) { break }
+    }
+}
 if ($CheckLanguage) {
-    if ($engine) { exit 0 } else { exit 1 }
+    if ($engine) {
+        [Console]::WriteLine("Windows OCR: " + $engine.RecognizerLanguage.LanguageTag)
+        exit 0
+    }
+    $tags = @($languages | ForEach-Object { $_.LanguageTag })
+    [Console]::Error.WriteLine("No Simplified Chinese OCR engine. Installed OCR languages: [" + ($tags -join ', ') + "]")
+    exit 2
 }
 while ($null -ne ($path = [Console]::ReadLine())) {
+    if (!$engine) {
+        [Console]::WriteLine((ConvertTo-Json -Compress -InputObject @{code='language_unavailable'; error='Windows Simplified Chinese OCR is unavailable.'}))
+        continue
+    }
     $stream = $null
     $bitmap = $null
     try {
-        if (!$engine) { throw "Install the Windows Simplified Chinese OCR language feature." }
         $file = Wait-Operation ([Windows.Storage.StorageFile]::GetFileFromPathAsync($path)) ([Windows.Storage.StorageFile])
         $stream = Wait-Operation ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
         $decoder = Wait-Operation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])

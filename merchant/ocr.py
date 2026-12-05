@@ -1,7 +1,6 @@
 import atexit
 import json
 import math
-import os
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
@@ -9,6 +8,8 @@ import tempfile
 from threading import Lock, Thread
 
 from PIL import Image, ImageOps
+
+from .runtime import windows_ocr_command
 
 
 # zh-Hans OCR can alternate between scripts for the same in-game glyphs.
@@ -21,30 +22,23 @@ class OCRUnavailable(RuntimeError):
 
 
 class OCR:
-    """Batch small game labels into a single local Windows OCR request."""
+    """Read game labels with Windows OCR or the bundled local model."""
 
     def __init__(self):
         self.lock = Lock()
         self.closed = False
-        self._start()
+        self.proc = None
+        self.portable = None
+        self.native_error = None
+        try:
+            self._start()
+        except OSError as error:
+            self.native_error = str(error)
         atexit.register(self.close)
 
     def _start(self):
-        shell = (
-            Path(os.environ["SystemRoot"])
-            / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        )
         self.proc = subprocess.Popen(
-            [
-                str(shell),
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(Path(__file__).with_name("winocr.ps1")),
-            ],
+            windows_ocr_command(),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             encoding="utf-8",
@@ -69,6 +63,8 @@ class OCR:
             responses.put(None)
 
     def _stop(self):
+        if self.proc is None:
+            return
         try:
             self.proc.stdin.close()
         except OSError:
@@ -80,12 +76,14 @@ class OCR:
             self.proc.wait()
         self.reader.join()
         self.proc.stdout.close()
+        self.proc = None
 
     def close(self):
         with self.lock:
             if not self.closed:
                 self.closed = True
                 self._stop()
+                self.portable = None
                 atexit.unregister(self.close)
 
     def _recognize(self, path):
@@ -99,7 +97,7 @@ class OCR:
             raise BrokenPipeError("Windows OCR 进程已退出")
         result = json.loads(line)
         if "error" in result:
-            raise RuntimeError(result["error"])
+            raise OCRUnavailable(result["error"])
         # WinRT word boxes use deskewed axes. Rotate around the centre of
         # the bitmap used for OCR, including cropped images and label sheets.
         angle = math.radians(result.get("angle") or 0)
@@ -118,28 +116,44 @@ class OCR:
                 word[1:] = [cx - box_w / 2, cy - box_h / 2, box_w, box_h]
         return result["words"]
 
-    def words(self, image):
+    def _windows_words(self, image):
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as dest:
             path = dest.name
         try:
             image.save(path)
-            with self.lock:
-                if self.closed:
-                    raise RuntimeError("Windows OCR 已关闭")
-                for attempt in range(2):
-                    try:
-                        return self._recognize(path)
-                    except (OSError, json.JSONDecodeError) as error:
-                        # A delayed reply belongs to this image alone. Each
-                        # replacement worker starts with an empty response queue.
-                        self._stop()
-                        self._start()
-                        if attempt:
-                            raise OCRUnavailable(
-                                f"本机 OCR 重启后仍无有效应答：{error}"
-                            ) from error
+            try:
+                return self._recognize(path)
+            except (OSError, json.JSONDecodeError):
+                # A delayed reply must not be reused for a different image.
+                self._stop()
+                self._start()
+                return self._recognize(path)
         finally:
             Path(path).unlink(missing_ok=True)
+
+    def words(self, image):
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("OCR 已关闭")
+            if self.native_error is None:
+                try:
+                    return self._windows_words(image)
+                except (OSError, ValueError, KeyError, OCRUnavailable) as error:
+                    self.native_error = str(error)
+                    self._stop()
+            try:
+                if self.portable is None:
+                    from .portable_ocr import PortableOCR
+
+                    self.portable = PortableOCR()
+                words = self.portable.words(image)
+                for word in words:
+                    word[0] = word[0].translate(SCRIPT_VARIANTS)
+                return words
+            except Exception as error:
+                raise OCRUnavailable(
+                    f"Windows 中文 OCR 无法使用（{self.native_error}），随包中文 OCR 也未能识别：{error}"
+                ) from error
 
     def fields(self, frame, fields):
         pages = []

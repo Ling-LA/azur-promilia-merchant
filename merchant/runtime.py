@@ -19,6 +19,32 @@ def signature():
     return hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest()
 
 
+def windows_ocr_command():
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    return [
+        str(shell),
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", str(ROOT / "merchant" / "winocr.ps1"),
+    ]
+
+
+def prepare_ocr(python, run, report):
+    report("正在检查 Windows 简体中文 OCR…")
+    try:
+        if run(*windows_ocr_command(), "-CheckLanguage", timeout=30) == 0:
+            return
+    except (OSError, subprocess.TimeoutExpired) as error:
+        report(f"未能启动 Windows OCR 检查：{error}")
+    report("Windows 中文 OCR 不可用，正在验证随工具提供的中文识别模型…")
+    try:
+        result = run(python, "-m", "merchant.portable_ocr", "--check", timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RuntimeError(f"内置中文 OCR 检查未完成：{error}") from error
+    if result:
+        raise RuntimeError("内置中文 OCR 未能加载。请将 Windows 完整包重新解压到新文件夹，再启动工具。")
+    report("内置中文 OCR 已就绪。")
+
+
 def compatible():
     import struct
     import sysconfig
@@ -225,37 +251,7 @@ def prepare(updated=False):
                             python, __file__, "--check"
                         ):
                             raise RuntimeError("已安装的依赖未通过加载检查")
-                report("正在核对 Windows 简体中文 OCR…")
-                ps = (
-                    Path(os.environ["SystemRoot"])
-                    / "System32/WindowsPowerShell/v1.0/powershell.exe"
-                )
-                probe = [
-                    ps,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "RemoteSigned",
-                    "-File",
-                    ROOT / "merchant" / "winocr.ps1",
-                    "-CheckLanguage",
-                ]
-                if run(*probe):
-                    report("正在安装 Windows 简体中文 OCR，请确认系统权限提示…")
-                    # The elevated child runs only the fixed Windows capability operation.
-                    script = (
-                        "$ErrorActionPreference='Stop'; "
-                        "$p=Start-Process dism.exe -ArgumentList "
-                        "'/Online /Add-Capability /CapabilityName:Language.OCR~~~zh-CN~0.0.1.0' "
-                        "-Verb RunAs -WindowStyle Hidden -Wait -PassThru; exit $p.ExitCode"
-                    )
-                    if run(ps, "-NoProfile", "-Command", script, timeout=1800) not in (
-                        0,
-                        3010,
-                    ) or run(*probe):
-                        raise RuntimeError(
-                            "简体中文 OCR 尚未就绪，请检查 Windows 更新或重启后重试"
-                        )
+                prepare_ocr(python, run, report)
                 if run(python, __file__, "--remember"):
                     raise RuntimeError("保存运行环境失败")
                 report("环境已就绪，正在打开家园行商…")
