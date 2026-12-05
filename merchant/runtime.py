@@ -21,11 +21,14 @@ def signature():
 
 def compatible():
     import struct
+    import sysconfig
     import tkinter
     import venv  # noqa: F401
 
     return (
         (3, 10) <= sys.version_info[:2] <= (3, 14)
+        and sys.implementation.name == "cpython"
+        and not sysconfig.get_config_var("Py_GIL_DISABLED")
         and struct.calcsize("P") == 8
         and tkinter.TkVersion >= 8.6
     )
@@ -41,13 +44,23 @@ def dependencies_ready():
         if req.marker is None or req.marker.evaluate():
             if metadata.version(req.name) not in req.specifier:
                 return False
-    import cv2  # noqa: F401
+    import cv2
     import numpy  # noqa: F401
     import PIL.Image  # noqa: F401
     from maa.controller import Win32Controller  # noqa: F401
     from pycaw.pycaw import AudioUtilities  # noqa: F401
+    import pythoncom  # noqa: F401
+    import pywintypes  # noqa: F401
+    import win32api  # noqa: F401
+    import win32con  # noqa: F401
+    import win32event  # noqa: F401
+    import win32gui  # noqa: F401
+    import win32security  # noqa: F401
+    from win32com.shell import shell, shellcon  # noqa: F401
 
-    return True
+    # A partial OpenCV install can leave an importable directory without its bindings.
+    pixel = numpy.zeros((1, 1, 3), dtype=numpy.uint8)
+    return cv2.cvtColor(pixel, cv2.COLOR_RGB2GRAY).shape == (1, 1)
 
 
 def remember_environment():
@@ -75,10 +88,24 @@ def ready_for_dashboard(updated):
         # Only launch this interpreter or the venv created by our installer.
         current = Path(sys.executable).with_name("pythonw.exe")
         managed = RUNTIME / "venv" / "Scripts" / "pythonw.exe"
-        if record["requirements"] == signature() and interpreter.is_file():
-            if interpreter == current and compatible() and dependencies_ready():
-                return True
-            if interpreter == managed and interpreter != current:
+        if (
+            record["requirements"] == signature()
+            and interpreter in (current, managed)
+            and interpreter.is_file()
+        ):
+            # Test the exact interpreter before handing it the UI. A stale venv
+            # on Windows can retain its launchers after its base Python was removed.
+            probe = subprocess.run(
+                [str(interpreter.with_name("python.exe")), __file__, "--check"],
+                cwd=ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=60,
+            )
+            if probe.returncode == 0:
+                if interpreter == current:
+                    return True
                 subprocess.Popen(
                     [
                         str(managed),
@@ -89,6 +116,7 @@ def ready_for_dashboard(updated):
                 return False
     except (
         OSError,
+        subprocess.TimeoutExpired,
         ImportError,
         ValueError,
         TypeError,
@@ -175,6 +203,10 @@ def prepare(updated=False):
                             raise RuntimeError("创建 Python 环境失败")
                         python = managed
                     report("正在下载并安装依赖，下载详情已写入 setup.log…")
+                    if run(python, "-m", "pip", "--version") and run(
+                        python, "-m", "ensurepip", "--upgrade"
+                    ):
+                        raise RuntimeError("工具的 Python 环境无法修复 pip，请查看安装日志")
                     pip = [
                         python,
                         "-m",

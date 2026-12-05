@@ -1,5 +1,14 @@
 """Native Windows dashboard and elevated task worker."""
 
+import sys
+
+if __name__ == "__main__" and sys.argv[1:2] != ["--worker"]:
+    import runpy
+    from pathlib import Path
+
+    runpy.run_path(str(Path(__file__).with_name("启动行商.pyw")), run_name="__main__")
+    raise SystemExit(0)
+
 import contextlib
 import ctypes
 import json
@@ -9,7 +18,6 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from datetime import datetime
 import subprocess
-import sys
 from threading import Thread
 import time
 import tkinter as tk
@@ -816,6 +824,4 @@ def launch_dashboard():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--worker"]:
-        sys.exit(worker(Path(sys.argv[2])))
-    launch_dashboard()
+    sys.exit(worker(Path(sys.argv[2])))
